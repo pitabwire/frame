@@ -11,41 +11,58 @@ import (
 	"unicode"
 )
 
+// oauthCodeKey is the OAuth authorization-code parameter name.
+const oauthCodeKey = "code"
+
 // Placeholder replaces credential material in redacted output.
 const Placeholder = "xxxxx"
 
 //nolint:gochecknoglobals // immutable lookup table
 var sensitiveQueryParams = map[string]struct{}{
-	"password":             {},
-	"sslpassword":          {},
-	"id_token":             {},
-	"pass":                 {},
-	"passwd":               {},
-	"pwd":                  {},
-	"secret":               {},
-	"client_secret":        {},
-	"token":                {},
-	"access_token":         {},
-	"refresh_token":        {},
-	"auth_token":           {},
-	"api_key":              {},
-	"apikey":               {},
-	"key":                  {},
-	"sig":                  {},
-	"signature":            {},
-	"x-amz-signature":      {},
-	"x-amz-credential":     {},
-	"x-amz-security-token": {},
-	"x-goog-signature":     {},
-	"x-goog-credential":    {},
-	"awsaccesskeyid":       {},
-	"credentials":          {},
-	"nkey":                 {},
-	"jwt":                  {},
+	"password":              {},
+	"sslpassword":           {},
+	"id_token":              {},
+	"pass":                  {},
+	"passwd":                {},
+	"pwd":                   {},
+	"secret":                {},
+	"client_secret":         {},
+	"token":                 {},
+	"access_token":          {},
+	"refresh_token":         {},
+	"auth_token":            {},
+	"api_key":               {},
+	"apikey":                {},
+	"key":                   {},
+	"sig":                   {},
+	"signature":             {},
+	"x-amz-signature":       {},
+	"x-amz-credential":      {},
+	"x-amz-security-token":  {},
+	"x-goog-signature":      {},
+	"x-goog-credential":     {},
+	"awsaccesskeyid":        {},
+	"credentials":           {},
+	"nkey":                  {},
+	"jwt":                   {},
+	oauthCodeKey:            {}, // OAuth authorization code on redirect callbacks
+	"client_assertion":      {},
+	"assertion":             {},
+	"private_key":           {},
+	"aws_secret_access_key": {},
+	"session":               {},
+	"session_id":            {},
+	"sessionid":             {},
+	"otp":                   {},
 }
 
 // keywordPasswordPattern matches password=value in libpq keyword/value DSNs.
-var keywordPasswordPattern = regexp.MustCompile(`(?i)(\b(?:ssl)?password\s*=\s*)('(?:[^'\\]|\\.)*'|\S+)`)
+var keywordPasswordPattern = regexp.MustCompile(
+	`(?i)(\b(?:ssl)?password\s*=\s*)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\S+)`)
+
+// urlSchemePattern recognises strings that start with a URL scheme. Keyword
+// DSNs whose other fields contain "://" (options=http://x) are not URLs.
+var urlSchemePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.\-]*://`)
 
 // URL returns raw with credentials removed so it is safe to log or embed
 // in errors: the userinfo password and sensitive query parameters are
@@ -62,7 +79,7 @@ func URL(raw string) string {
 		return raw
 	}
 
-	if !strings.Contains(raw, "://") {
+	if !urlSchemePattern.MatchString(raw) {
 		return keywordPasswordPattern.ReplaceAllString(raw, "${1}"+Placeholder)
 	}
 
@@ -82,11 +99,11 @@ func URL(raw string) string {
 	}
 
 	if u.RawQuery != "" {
-		u.RawQuery = redactQuery(u.RawQuery)
+		u.RawQuery = redactParams(u.RawQuery)
 	}
 	if u.Fragment != "" {
 		// OAuth implicit/hybrid flows return tokens in the fragment.
-		u.Fragment = redactQuery(u.Fragment)
+		u.Fragment = redactParams(u.Fragment)
 		u.RawFragment = ""
 	}
 
@@ -119,10 +136,9 @@ func maskUpToLastAt(raw string) string {
 		prefix = Placeholder
 		tail = rest[at:]
 	}
-	if q := strings.IndexAny(tail, "?#"); q >= 0 {
-		tail = tail[:q+1] + redactParams(tail[q+1:])
-	}
-	return scheme + "://" + prefix + tail
+	// The last '@' may sit inside the query or fragment (?email=a@b.com),
+	// so mask sensitive pairs anywhere in what is left.
+	return scheme + "://" + prefix + redactParams(tail)
 }
 
 // redactParams masks sensitive key=value pairs separated by '&', '?' or '#'.
@@ -130,7 +146,7 @@ func redactParams(s string) string {
 	var b strings.Builder
 	start := 0
 	for i := 0; i <= len(s); i++ {
-		if i < len(s) && s[i] != '&' && s[i] != '?' && s[i] != '#' {
+		if i < len(s) && !isParamSeparator(rune(s[i])) {
 			continue
 		}
 		b.WriteString(redactQuery(s[start:i]))
@@ -195,7 +211,7 @@ func secrets(raw string) []string {
 	found = append(found, userinfoSecrets(raw)...)
 	found = append(found, querySecrets(raw)...)
 	for _, m := range keywordPasswordPattern.FindAllStringSubmatch(raw, -1) {
-		found = append(found, strings.Trim(m[2], "'"))
+		found = append(found, strings.Trim(m[2], "'\""))
 	}
 
 	out := make([]string, 0, len(found))
@@ -261,9 +277,7 @@ func querySecrets(raw string) []string {
 		return nil
 	}
 	var out []string
-	for _, pair := range strings.FieldsFunc(raw[start+1:], func(r rune) bool {
-		return r == '&' || r == '?' || r == '#'
-	}) {
+	for _, pair := range strings.FieldsFunc(raw[start+1:], isParamSeparator) {
 		k, v, _ := strings.Cut(pair, "=")
 		if isSensitiveParam(k) {
 			out = append(out, v)
@@ -288,12 +302,20 @@ func withDecodedForms(v string) []string {
 	return out
 }
 
+// isParamSeparator reports separators between key=value pairs in query
+// strings, fragments and form bodies ('&', ';', '?', '#').
+func isParamSeparator(r rune) bool {
+	return r == '&' || r == ';' || r == '?' || r == '#'
+}
+
 func isSensitiveParam(key string) bool {
 	if decoded, err := url.QueryUnescape(key); err == nil {
 		key = decoded
 	}
-	_, ok := sensitiveQueryParams[strings.ToLower(key)]
-	return ok
+	if _, ok := sensitiveQueryParams[strings.ToLower(key)]; ok {
+		return true
+	}
+	return isSensitiveBodyKey(key, true)
 }
 
 func redactQuery(rawQuery string) string {
@@ -336,26 +358,46 @@ func HeaderValue(name, value string) string {
 	return value
 }
 
-// Body masks credential fields in JSON or form-encoded bodies before they
-// are logged: passwords, client secrets and assertions, OAuth tokens, API
-// keys, OTPs, and (form-encoded only) the OAuth authorization "code". Keys
-// match case-insensitively and regardless of '_' / '-' separators
-// (clientSecret, client_secret, new-password). String, numeric, boolean,
-// array and object values are all masked, as is a value cut off by a
-// truncated body.
+// Body masks credential fields in JSON, form-encoded, escaped-JSON and
+// simple XML bodies before they are logged. Keys match case-insensitively,
+// after JSON-unescaping and URL-decoding, ignoring '_' / '-' / '.'
+// separators and form brackets (user[password]). Masked keys include
+// passwords and passphrases, client secrets and assertions, OAuth tokens,
+// Authorization and Cookie, session ids, API, signing, encryption and
+// access keys, OTP, verification and device codes, and card numbers.
+//
+// The OAuth authorization "code": it is always masked in form bodies. In
+// JSON it is masked when its value is a string and kept when it is a
+// number (status/error codes). Benign *_code fields (status_code,
+// country_code, ...) are kept.
+//
+// String, numeric, boolean, array and object values are all masked, as is a
+// value cut off by a truncated body.
 func Body(body string) string {
 	if body == "" {
 		return body
 	}
-	return redactFormBody(redactJSONBody(body))
+	body = redactJSONBody(body)
+	body = redactEscapedJSON(body)
+	body = redactXMLElements(body)
+	return redactFormBody(body)
 }
 
-// jsonKeyPattern finds `"key"` followed by ':'.
-var jsonKeyPattern = regexp.MustCompile(`"((?:[^"\\]|\\.)*)"\s*:\s*`)
+// jsonKeyPattern finds a quoted key ("key" or 'key') followed by ':'.
+var jsonKeyPattern = regexp.MustCompile(`"((?:[^"\\]|\\.)*)"\s*:\s*|'((?:[^'\\]|\\.)*)'\s*:\s*`)
 
-// formPairPattern finds key=value pairs at the start of the body or after
-// '&', '?' or whitespace.
-var formPairPattern = regexp.MustCompile(`(^|[&?\s])([A-Za-z0-9_.\-]+)=([^&\s]*)`)
+// escapedJSONPairPattern finds \"key\":\"value\" inside a JSON string that
+// itself carries JSON.
+var escapedJSONPairPattern = regexp.MustCompile(
+	`(\\"((?:[^"\\]|\\[^"])*)\\"\s*:\s*)\\"(?:[^"\\]|\\[^"])*\\"`)
+
+// xmlElementPattern finds <key ...>value</key>.
+var xmlElementPattern = regexp.MustCompile(
+	`<([A-Za-z_][\w.\-]*)((?:\s[^>]*)?)>([^<]*)</([A-Za-z_][\w.\-]*)>`)
+
+// formPairPattern finds key=value pairs at the start of the body or after a
+// pair separator or whitespace.
+var formPairPattern = regexp.MustCompile(`(^|[&?;\s])([A-Za-z0-9_.\-%\[\]]+)=([^&;\s]*)`)
 
 func redactJSONBody(body string) string {
 	var b strings.Builder
@@ -365,7 +407,13 @@ func redactJSONBody(body string) string {
 		if keyStart < last {
 			continue // inside a value we already replaced
 		}
-		if !isSensitiveBodyKey(body[m[2]:m[3]], false) {
+		var key string
+		if m[2] >= 0 {
+			key = body[m[2]:m[3]]
+		} else {
+			key = body[m[4]:m[5]]
+		}
+		if !isSensitiveJSONField(key, body, valueStart) {
 			continue
 		}
 		end := jsonValueEnd(body, valueStart)
@@ -380,6 +428,35 @@ func redactJSONBody(body string) string {
 	return b.String()
 }
 
+// isSensitiveJSONField applies the key rules plus the JSON "code" decision:
+// a string value is masked, a numeric one is kept.
+func isSensitiveJSONField(key, body string, valueStart int) bool {
+	if normaliseKey(key) == oauthCodeKey {
+		return valueStart < len(body) && (body[valueStart] == '"' || body[valueStart] == '\'')
+	}
+	return isSensitiveBodyKey(key, false)
+}
+
+func redactEscapedJSON(body string) string {
+	return escapedJSONPairPattern.ReplaceAllStringFunc(body, func(pair string) string {
+		m := escapedJSONPairPattern.FindStringSubmatch(pair)
+		if !isSensitiveBodyKey(m[2], false) && normaliseKey(m[2]) != oauthCodeKey {
+			return pair
+		}
+		return m[1] + `\"` + Placeholder + `\"`
+	})
+}
+
+func redactXMLElements(body string) string {
+	return xmlElementPattern.ReplaceAllStringFunc(body, func(el string) string {
+		m := xmlElementPattern.FindStringSubmatch(el)
+		if m[1] != m[4] || !isSensitiveBodyKey(m[1], true) {
+			return el
+		}
+		return "<" + m[1] + m[2] + ">" + Placeholder + "</" + m[4] + ">"
+	})
+}
+
 // jsonValueEnd returns the index just past the JSON value starting at i,
 // or len(s) when the value is truncated.
 func jsonValueEnd(s string, i int) int {
@@ -387,7 +464,7 @@ func jsonValueEnd(s string, i int) int {
 		return len(s)
 	}
 	switch s[i] {
-	case '"':
+	case '"', '\'':
 		return jsonStringEnd(s, i)
 	case '[', '{':
 		return jsonContainerEnd(s, i)
@@ -400,13 +477,15 @@ func jsonValueEnd(s string, i int) int {
 	}
 }
 
-// jsonStringEnd returns the index just past the string starting at s[i]=='"'.
+// jsonStringEnd returns the index just past the string whose opening quote
+// (either kind) is s[i].
 func jsonStringEnd(s string, i int) int {
+	quote := s[i]
 	for j := i + 1; j < len(s); j++ {
 		switch s[j] {
 		case '\\':
 			j++
-		case '"':
+		case quote:
 			return j + 1
 		}
 	}
@@ -419,7 +498,7 @@ func jsonContainerEnd(s string, i int) int {
 	depth := 0
 	for j := i; j < len(s); j++ {
 		switch s[j] {
-		case '"':
+		case '"', '\'':
 			j = jsonStringEnd(s, j) - 1
 		case '[', '{':
 			depth++
@@ -446,36 +525,66 @@ func redactFormBody(body string) string {
 //nolint:gochecknoglobals // immutable lookup tables
 var (
 	// sensitiveKeySuffixes match normalised keys ending in them
-	// (newpassword, clientsecret, refreshtoken, xapikey, ...).
+	// (newpassword, clientsecret, refreshtoken, awssecretaccesskey, ...).
 	sensitiveKeySuffixes = []string{
-		"password", "passwd", "secret", "token", "apikey", "privatekey", "assertion", "credential", "credentials",
+		"password", "passwd", "passphrase", "passcode", "secret", "token", "assertion",
+		"credential", "credentials", "apikey", "privatekey", "secretkey", "signingkey",
+		"encryptionkey", "accesskey", "masterkey", "cardnumber", "sessionid",
 	}
 	// sensitiveExactKeys match whole normalised keys only.
 	sensitiveExactKeys = map[string]struct{}{
-		"pwd": {}, "pass": {}, "otp": {}, "pin": {}, "cvv": {}, "codeverifier": {}, "sig": {}, "signature": {},
+		"pwd": {}, "pass": {}, "otp": {}, "pin": {}, "cvv": {}, "cvc": {}, "codeverifier": {},
+		"sig": {}, "signature": {}, "authorization": {}, "proxyauthorization": {},
+		"cookie": {}, "setcookie": {}, "session": {},
+		// *_code fields that carry one-time secrets; other *_code fields
+		// (status_code, country_code, ...) are deliberately kept.
+		"otpcode": {}, "verificationcode": {}, "devicecode": {}, "usercode": {}, "authcode": {},
+		"authorizationcode": {}, "recoverycode": {}, "backupcode": {}, "mfacode": {}, "smscode": {},
+		"resetcode": {}, "confirmationcode": {}, "securitycode": {},
 	}
-	// benignTokenKeys end in "token"-like suffixes but carry no secret.
+	// benignKeys end in a sensitive-looking suffix but carry no secret.
 	benignKeys = map[string]struct{}{
 		"tokentype": {}, "tokenendpoint": {}, "nexttoken": {},
 	}
 )
 
-// isSensitiveBodyKey normalises key (lower case, no '_', '-' or '.') and
-// reports whether it names a credential. The OAuth authorization "code" is
-// only treated as secret in form bodies, where it is a grant parameter;
-// JSON "code" fields are usually status codes.
-func isSensitiveBodyKey(key string, form bool) bool {
-	norm := strings.Map(func(r rune) rune {
+// normaliseKey decodes JSON escapes (w) and URL escapes (%5F), takes
+// the innermost form bracket (user[password] -> password), and lowercases
+// with '_', '-' and '.' removed.
+func normaliseKey(key string) string {
+	if strings.Contains(key, `\`) {
+		if unq, err := strconv.Unquote(`"` + key + `"`); err == nil {
+			key = unq
+		}
+	}
+	if strings.Contains(key, "%") {
+		if dec, err := url.QueryUnescape(key); err == nil {
+			key = dec
+		}
+	}
+	if open := strings.LastIndex(key, "["); open >= 0 {
+		if inner := strings.TrimSuffix(key[open+1:], "]"); inner != "" {
+			key = inner
+		}
+	}
+	return strings.Map(func(r rune) rune {
 		switch r {
 		case '_', '-', '.':
 			return -1
 		}
 		return unicode.ToLower(r)
 	}, key)
+}
+
+// isSensitiveBodyKey reports whether key names a credential. The OAuth
+// authorization "code" only counts in form bodies here; JSON "code" is
+// decided by value type in isSensitiveJSONField.
+func isSensitiveBodyKey(key string, form bool) bool {
+	norm := normaliseKey(key)
 	if _, ok := benignKeys[norm]; ok {
 		return false
 	}
-	if form && norm == "code" {
+	if form && norm == oauthCodeKey {
 		return true
 	}
 	if _, ok := sensitiveExactKeys[norm]; ok {

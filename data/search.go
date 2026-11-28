@@ -3,11 +3,13 @@ package data
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/pitabwire/util"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"github.com/pitabwire/frame/v3/workerpool"
 )
@@ -34,13 +36,24 @@ const defaultBatchSize = 50
 //   - `Pagination` tracks the intended result window and streaming batch size.
 type SearchQuery struct {
 
-	// We query with the value key is in the form key = ? and value whatever should be substituted
+	// Keys are single predicates validated by CompileFilter ("column = ?", "column ILIKE ?",
+	// "properties ->> 'key' = ?", "column IS NULL", ...); a bare column means "column = ?".
+	// Values are always bound as parameters. Keys are never passed to SQL verbatim.
 	FiltersOrByValue  map[string]any
 	FiltersAndByValue map[string]any
+
+	// Filters and OrFilters are structured predicates (preferred over string keys).
+	Filters   []Filter
+	OrFilters []Filter
+
+	// Clauses are trusted, code-built predicates (e.g. gorm.Expr("a IS NULL OR a = ?", v)),
+	// AND-ed into the query as-is. Never build them from request input.
+	Clauses []clause.Expression
 
 	TimePeriod *TimePeriod
 	Pagination *Paginator
 
+	// OrderBy is validated by CompileOrderBy: "column [ASC|DESC] [NULLS FIRST|LAST], ...".
 	OrderBy string
 }
 
@@ -200,6 +213,35 @@ func WithSearchFiltersAndByValue(filters map[string]any) SearchOption {
 	}
 }
 
+// WithSearchFilters adds structured predicates combined with AND.
+func WithSearchFilters(filters ...Filter) SearchOption {
+	return func(query *SearchQuery) {
+		query.Filters = append(query.Filters, filters...)
+	}
+}
+
+// WithSearchOrFilters adds structured predicates combined with OR (as one group).
+func WithSearchOrFilters(filters ...Filter) SearchOption {
+	return func(query *SearchQuery) {
+		query.OrFilters = append(query.OrFilters, filters...)
+	}
+}
+
+// WithSearchClauses adds trusted, code-built predicates combined with AND. They are not
+// validated: use them only for constant SQL written in code, never for request input.
+func WithSearchClauses(clauses ...clause.Expression) SearchOption {
+	return func(query *SearchQuery) {
+		query.Clauses = append(query.Clauses, clauses...)
+	}
+}
+
+// WithSearchOrderBy sets the ORDER BY list (validated when the search runs).
+func WithSearchOrderBy(orderBy string) SearchOption {
+	return func(query *SearchQuery) {
+		query.OrderBy = orderBy
+	}
+}
+
 // WithSearchByTimePeriod constrains the search to the provided date range.
 func WithSearchByTimePeriod(period *TimePeriod) SearchOption {
 	return func(query *SearchQuery) {
@@ -209,8 +251,6 @@ func WithSearchByTimePeriod(period *TimePeriod) SearchOption {
 
 // SearchFunc performs a complex search with pagination and filtering.
 // It accepts a validation function to check column names, allowing flexible validation strategies.
-//
-//nolint:gocognit // complexity is inherent to comprehensive search logic
 func SearchFunc[T any](
 	ctx context.Context,
 	dbConnection *gorm.DB,
@@ -235,64 +275,95 @@ func SearchFunc[T any](
 		Limit(limit).
 		Offset(paginator.Offset)
 
+	db, err := applySearchQuery(db, query, validateColumn)
+	if err != nil {
+		util.Log(ctx).WithError(err).Warn("rejected search query")
+		return nil, err
+	}
+
+	// Execute query with pointer to slice
+	err = db.Find(&entities).Error
+
+	return entities, err
+}
+
+// applySearchQuery validates every caller-supplied fragment of query (order by, time
+// period column, filter keys, structured filters) and applies it to db. Nothing from the
+// query reaches SQL except canonical predicates rebuilt by the validators and bound values.
+//
+//nolint:gocognit // one validated branch per query component
+func applySearchQuery(db *gorm.DB, query *SearchQuery, validateColumn func(string) error) (*gorm.DB, error) {
 	if query.OrderBy != "" {
-		db = db.Order(query.OrderBy)
+		orderBy, err := CompileOrderBy(query.OrderBy, validateColumn)
+		if err != nil {
+			return nil, err
+		}
+		db = db.Order(orderBy)
 	}
 
 	if query.TimePeriod != nil {
-		// Apply date range filter if range was provided
-		if err := validateColumn(query.TimePeriod.Field); err != nil {
+		field := strings.TrimSpace(query.TimePeriod.Field)
+		if err := ValidateIdentifier(field); err != nil {
 			return nil, err
 		}
-
-		// Use RFC3339 format for proper timezone handling
+		if err := validateColumn(field); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidSearchFilter, err)
+		}
 		db = db.Where(
-			fmt.Sprintf("%s BETWEEN ? AND ?", query.TimePeriod.Field),
+			field+" BETWEEN ? AND ?",
 			query.TimePeriod.StartDate.Format(time.RFC3339),
 			query.TimePeriod.StopDate.Format(time.RFC3339))
 	}
 
-	if len(query.FiltersAndByValue) > 0 {
-		// Apply field filters with validation
-		for k, v := range query.FiltersAndByValue {
-			// Validate column name before using
-			if err := validateColumn(k); err != nil {
-				return nil, err
-			}
-			if v == "" {
-				db = db.Where(k)
-			} else {
-				db = db.Where(k, v)
-			}
+	for _, key := range sortedKeys(query.FiltersAndByValue) {
+		c, err := CompileFilter(key, query.FiltersAndByValue[key], validateColumn)
+		if err != nil {
+			return nil, err
 		}
+		db = db.Where(c.SQL, c.Args...)
+	}
+	for _, f := range query.Filters {
+		c, err := f.Compile(validateColumn)
+		if err != nil {
+			return nil, err
+		}
+		db = db.Where(c.SQL, c.Args...)
+	}
+	for _, expr := range query.Clauses {
+		db = db.Where(expr)
 	}
 
-	// Apply text search across multiple fields
-	// ---- OR Text Search ----
-	if len(query.FiltersOrByValue) > 0 {
-		var orClauses []string
-		var orValues []any
-
-		for k, v := range query.FiltersOrByValue {
-			if err := validateColumn(k); err != nil {
-				return nil, err
-			}
-
-			orClauses = append(orClauses, k)
-			if strings.Contains(k, "?") {
-				orValues = append(orValues, v)
-			}
+	var orClauses []string
+	var orValues []any
+	for _, key := range sortedKeys(query.FiltersOrByValue) {
+		c, err := CompileFilter(key, query.FiltersOrByValue[key], validateColumn)
+		if err != nil {
+			return nil, err
 		}
-
-		if len(orClauses) > 0 {
-			// Example: (name ILIKE ? OR topic ILIKE ?)
-			combined := "(" + strings.Join(orClauses, " OR ") + ")"
-			db = db.Where(combined, orValues...)
-		}
+		orClauses = append(orClauses, c.SQL)
+		orValues = append(orValues, c.Args...)
 	}
+	for _, f := range query.OrFilters {
+		c, err := f.Compile(validateColumn)
+		if err != nil {
+			return nil, err
+		}
+		orClauses = append(orClauses, c.SQL)
+		orValues = append(orValues, c.Args...)
+	}
+	if len(orClauses) > 0 {
+		// Example: (name ILIKE ? OR topic ILIKE ?)
+		db = db.Where("("+strings.Join(orClauses, " OR ")+")", orValues...)
+	}
+	return db, nil
+}
 
-	// Execute query with pointer to slice
-	err := db.Find(&entities).Error
-
-	return entities, err
+// sortedKeys gives a deterministic predicate order (stable SQL, plan cache friendly).
+func sortedKeys(m map[string]any) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }

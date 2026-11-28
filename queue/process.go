@@ -94,9 +94,20 @@ func (s *subscriber) processReceivedMessage(ctx context.Context, msg *pubsub.Mes
 		return nil
 	})
 
-	submitErr := workerpool.SubmitJob[any](ctx, s.workManager, job)
+	submitErr := s.submitWithBackPressure(ctx, job)
 	if submitErr != nil {
 		msg.Nack()
+		if workerpool.IsPoolOverload(submitErr) || ctx.Err() != nil {
+			// Still full after waiting, or shutting down: hand the message back for
+			// redelivery and keep the listener alive. A busy pool is not a fault.
+			util.Log(ctx).
+				WithField("name", s.reference).
+				WithField("url", data.RedactURL(s.url)).
+				WithError(submitErr).
+				Warn("worker pool busy, message returned for redelivery")
+			s.metrics.closeMessage(time.Now(), submitErr)
+			return nil //nolint:nilerr // a busy pool is handled by redelivery, not a listener fault
+		}
 		logger := util.Log(ctx).
 			WithField("name", s.reference).
 			WithField("function", "processReceivedMessage").
@@ -107,6 +118,45 @@ func (s *subscriber) processReceivedMessage(ctx context.Context, msg *pubsub.Mes
 	}
 
 	return nil
+}
+
+const (
+	submitBackoffInitial = 5 * time.Millisecond
+	submitBackoffMax     = 250 * time.Millisecond
+	submitBackoffFactor  = 2
+	// submitMaxWait bounds how long a received message is held while the pool is full,
+	// well inside typical ack deadlines, so the broker does not redeliver it meanwhile.
+	submitMaxWait = 10 * time.Second
+)
+
+// submitWithBackPressure submits job, waiting with back-off while the worker pool is full.
+// The listener does not receive further messages while it waits, so a saturated pool
+// slows consumption instead of failing it. Returns the overload error if the pool stays
+// full for submitMaxWait, or the context error on shutdown.
+func (s *subscriber) submitWithBackPressure(ctx context.Context, job workerpool.Job[any]) error {
+	err := workerpool.SubmitJob[any](ctx, s.workManager, job)
+	if !workerpool.IsPoolOverload(err) {
+		return err
+	}
+
+	deadline := time.Now().Add(submitMaxWait)
+	delay := submitBackoffInitial
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+		}
+
+		err = workerpool.SubmitJob[any](ctx, s.workManager, job)
+		if !workerpool.IsPoolOverload(err) || time.Now().After(deadline) {
+			return err
+		}
+		delay = min(delay*submitBackoffFactor, submitBackoffMax)
+		timer.Reset(delay)
+	}
 }
 
 // processDeliverySync runs processDelivery on the worker pool and waits for completion.

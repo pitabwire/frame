@@ -357,3 +357,13 @@ func ConsumeResultStream[T any](ctx context.Context, job JobResultPipe[T], consu
 		}
 	}
 }
+
+// ErrPoolOverload is returned by Submit when every worker is busy and the pool does not
+// queue tasks (the default, non-blocking pool). It is transient: capacity returns as
+// running tasks finish.
+var ErrPoolOverload = ants.ErrPoolOverload
+
+// IsPoolOverload reports whether err means the pool was full at submit time.
+func IsPoolOverload(err error) bool {
+	return errors.Is(err, ants.ErrPoolOverload)
+}

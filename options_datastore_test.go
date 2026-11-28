@@ -2,10 +2,13 @@ package frame_test
 
 import (
 	"context"
+	"net/url"
 	"sync/atomic"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/pitabwire/frame/v3"
+	"github.com/pitabwire/frame/v3/datastore"
 	"github.com/pitabwire/frame/v3/datastore/dialect"
 	"github.com/pitabwire/frame/v3/datastore/pool"
 	"github.com/pitabwire/frame/v3/frametests"
@@ -90,4 +93,56 @@ func (s *DatastoreOptionsTestSuite) TestWithTenancyProviderNilDisablesEnforcemen
 		require.Nil(t, svc.TenancyProvider(),
 			"svc.TenancyProvider should be nil when explicitly disabled")
 	})
+}
+
+// A service in a secure tenancy mode must start (pool open, gorm ping), pass
+// its readiness checks, and serve tenant-scoped queries. The pool ping and
+// the readiness checks run before any request claims exist.
+func (s *DatastoreOptionsTestSuite) TestSecureModeServiceStartsAndServes() {
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		adminDSN := dep.ByIsDatabase(t.Context()).GetDS(t.Context()).String()
+		dsn := appRoleDSN(t, adminDSN)
+		for _, mode := range []tenancy.SecurityMode{tenancy.ModeHybrid, tenancy.ModeFailClosed} {
+			ctx, svc := frame.NewService(
+				frame.WithName("secure-startup-test"),
+				frametests.WithNoopDriver(),
+				frame.WithTenancySecurityMode(mode),
+				frame.WithDatastore(pool.WithConnection(dsn, false)),
+			)
+
+			require.Empty(t, svc.GetStartupErrors(), "mode %v must start cleanly", mode)
+			for _, c := range svc.HealthCheckers() {
+				require.NotPanics(t, func() { require.NoError(t, c.CheckHealth(), "mode %v: %T", mode, c) })
+			}
+
+			reqCtx := tenancy.WithClaims(ctx, &tenancy.Claims{TenantID: "t-startup", PartitionIDs: []string{"p"}})
+			db := svc.DatastoreManager().GetPool(reqCtx, datastore.DefaultPoolName).DB(reqCtx, false)
+			var bound string
+			require.NoError(t, db.Raw("SELECT current_setting('app.tenant_id', true)").Scan(&bound).Error)
+			require.Equal(t, "t-startup", bound, "mode %v: requests are served under their own tenancy", mode)
+
+			svc.Stop(ctx)
+		}
+	})
+}
+
+// appRoleDSN creates an unprivileged login role (RLS applies to it, unlike
+// the container superuser) and returns adminDSN rewritten to use it.
+func appRoleDSN(t *testing.T, adminDSN string) string {
+	t.Helper()
+	const role, password = "frame_app_rls", "app-role-pw"
+	conn, err := pgx.Connect(t.Context(), adminDSN)
+	require.NoError(t, err)
+	defer conn.Close(context.Background())
+	_, err = conn.Exec(t.Context(), `DO $$ BEGIN
+		IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '`+role+`') THEN
+			CREATE ROLE `+role+` LOGIN PASSWORD '`+password+`' NOSUPERUSER NOBYPASSRLS;
+		END IF;
+	END $$;`)
+	require.NoError(t, err)
+
+	u, err := url.Parse(adminDSN)
+	require.NoError(t, err)
+	u.User = url.UserPassword(role, password)
+	return u.String()
 }

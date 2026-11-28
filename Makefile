@@ -64,6 +64,17 @@ FUZZTIME ?= 30s
 fuzz-redact: ## fuzz internal/redact for $(FUZZTIME)
 	go test ./internal/redact/ -run '^$$' -fuzz=FuzzURLUserinfo -fuzztime=$(FUZZTIME)
 
+# Million-query tenancy scale/soak suite against direct Postgres, PgBouncer
+# transaction mode (prepared statements on) and PgBouncer session mode.
+# The short form (30k statements/backend) runs with every `go test`.
+SCALE_QUERIES ?= 1000000
+test-scale: ## tenancy scale/soak suite (FRAME_SCALE_* env tunes it)
+	FRAME_SCALE_QUERIES=$(SCALE_QUERIES) FRAME_SCALE_BASELINE=enforce \
+		go test ./tenancy/postgres/ -run '^TestTenancyAtScale$$' -count=1 -v -timeout 3h
+
+bench-tenancy: ## tenancy binding benchmarks (latency, allocs, round trips per op)
+	go test ./tenancy/postgres/ -run '^$$' -bench BenchmarkBound -benchmem -benchtime 3s -count 3
+
 gen_tls_certificates:
 	rm -f tests_runner/*.pem
 	# Generate ca file

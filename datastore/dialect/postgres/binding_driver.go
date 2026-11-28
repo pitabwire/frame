@@ -1,0 +1,892 @@
+package postgres
+
+import (
+	"container/list"
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"database/sql/driver"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"weak"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/stdlib"
+
+	"github.com/pitabwire/frame/v3/datastore/dialect"
+)
+
+// ErrBindingChangedInTransaction is returned when a statement inside a
+// transaction resolves a different TransactionBinding (e.g. other tenancy
+// claims) than the transaction was bound with. A transaction runs under one
+// binding. Mixing tenants inside a transaction is rejected instead of
+// silently running under the first binding.
+var ErrBindingChangedInTransaction = errors.New(
+	"dialect/postgres: statement resolves a different tenancy binding than its transaction")
+
+// UnboundConn is implemented by the driver connections Frame hands to
+// database/sql. Reach it through sql.Conn.Raw:
+//
+//	err := sqlConn.Raw(func(dc any) error {
+//		pgxConn := dc.(postgres.UnboundConn).UnboundPgxConn()
+//		_, err := pgxConn.CopyFrom(ctx, ...)
+//		return err
+//	})
+//
+// Statements issued on the returned *pgx.Conn are NOT tenancy-bound: no
+// set_config is applied, so the fail-closed RLS policy shows them no rows.
+// Use it only for operations that need the native protocol (COPY,
+// LISTEN/NOTIFY) and scope them yourself, e.g. inside a database/sql
+// transaction opened with the caller's claims (BeginTx binds it).
+//
+// Session-level state set on it (SET, set_config(..., false), LISTEN)
+// persists on the pooled server connection and, behind PgBouncer, reaches
+// other clients sharing that server. Prefer SET LOCAL inside a transaction
+// and undo session-level changes before returning the connection.
+type UnboundConn interface {
+	UnboundPgxConn() *pgx.Conn
+	UnboundStdlibConn() *stdlib.Conn
+}
+
+// databaseSQLResultFormats mirrors pgx stdlib: binary results only for the
+// types stdlib converts from binary; text for everything else, so
+// driver.Values are identical to plain stdlib.
+//
+//nolint:gochecknoglobals // immutable lookup table
+var databaseSQLResultFormats = pgx.QueryResultFormatsByOID{
+	pgtype.BoolOID:        1,
+	pgtype.ByteaOID:       1,
+	pgtype.CIDOID:         1,
+	pgtype.DateOID:        1,
+	pgtype.Float4OID:      1,
+	pgtype.Float8OID:      1,
+	pgtype.Int2OID:        1,
+	pgtype.Int4OID:        1,
+	pgtype.Int8OID:        1,
+	pgtype.OIDOID:         1,
+	pgtype.TimestampOID:   1,
+	pgtype.TimestamptzOID: 1,
+	pgtype.XIDOID:         1,
+}
+
+// bindingConnector wraps the pgx stdlib connector so every connection it
+// hands to database/sql applies the TransactionBinding per statement.
+type bindingConnector struct {
+	inner  driver.Connector
+	binder dialect.TransactionBinder
+}
+
+func (c *bindingConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	conn, err := c.inner.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	sc, ok := conn.(*stdlib.Conn)
+	if !ok {
+		_ = conn.Close()
+		return nil, fmt.Errorf("dialect/postgres: unexpected driver conn %T", conn)
+	}
+	caches := cachesFor(sc.Conn())
+	return &bindingConn{
+		Conn:         sc,
+		binder:       c.binder,
+		explicit:     map[string]*pgconn.StatementDescription{},
+		statements:   caches.statements,
+		descriptions: caches.descriptions,
+	}, nil
+}
+
+func (c *bindingConnector) Driver() driver.Driver { return c.inner.Driver() }
+
+const defaultBoundCacheCapacity = 512
+
+// connCaches are the statement caches of one underlying *pgx.Conn. They
+// must outlive the bindingConn wrapper: database/sql closes the wrapper on
+// every release (MaxIdleConns(0)) while the pgx connection, and the named
+// statements prepared on its server session, live on in pgxpool.
+type connCaches struct {
+	statements   *sdCache
+	descriptions *sdCache
+}
+
+//nolint:gochecknoglobals // registry keyed by the lifetime of pgx connections
+var connCacheRegistry sync.Map // weak.Pointer[pgx.Conn] -> *connCaches
+
+// cachesFor returns the caches of conn, creating them on first use. The
+// entry is dropped when the pgx connection is garbage collected.
+func cachesFor(conn *pgx.Conn) *connCaches {
+	key := weak.Make(conn)
+	if v, ok := connCacheRegistry.Load(key); ok {
+		if cc, isCaches := v.(*connCaches); isCaches {
+			return cc
+		}
+	}
+	capacity := conn.Config().StatementCacheCapacity
+	if capacity <= 0 {
+		capacity = defaultBoundCacheCapacity
+	}
+	descCapacity := conn.Config().DescriptionCacheCapacity
+	if descCapacity <= 0 {
+		descCapacity = defaultBoundCacheCapacity
+	}
+	fresh := &connCaches{statements: newSDCache(capacity), descriptions: newSDCache(descCapacity)}
+	v, loaded := connCacheRegistry.LoadOrStore(key, fresh)
+	if !loaded {
+		runtime.AddCleanup(conn, func(k weak.Pointer[pgx.Conn]) { connCacheRegistry.Delete(k) }, key)
+	}
+	cc, _ := v.(*connCaches)
+	return cc
+}
+
+// stmtSeq numbers explicitly prepared statements process-wide, so a name
+// is never reused on a server session even if a Deallocate failed.
+//
+//nolint:gochecknoglobals // process-wide counter
+var stmtSeq atomic.Uint64
+
+// bindingConn applies the binding statelessly. Every statement that runs
+// with a non-zero binding is sent as {binding; statement} in ONE network
+// round trip:
+//
+//   - a pgconn pipeline {set_config(..., true); statement} closed by a
+//     single Sync, so both run in one implicit transaction outside an
+//     explicit one, or inside the explicit one. Claim values are always
+//     sent as bind parameters, never placed into SQL text. Simple-protocol
+//     connections send bound statements exec-style (unnamed, untyped text
+//     parameters, text results);
+//   - an argument-less Exec holding several statements is split on
+//     top-level semicolons and each statement is sent as its own
+//     {binding; statement} pipeline inside one transaction (the caller's,
+//     or BEGIN...COMMIT around them). Embedded transaction control is
+//     refused (ErrTransactionControlInBoundExec).
+//
+// The binding is re-sent with every statement, including inside
+// transactions, so ROLLBACK TO SAVEPOINT (which discards a set_config made
+// inside the savepoint) can never leave a statement unbound. BeginTx sends
+// {BEGIN; binding} as one pipeline (one round trip).
+//
+// Results are requested in exactly the formats pgx stdlib requests and
+// converted with stdlib's own conversion code, so driver.Values are
+// identical to plain stdlib. No tenancy state is ever left on the
+// connection.
+//
+// Embedding *stdlib.Conn supplies Ping, ResetSession, CheckNamedValue and
+// Close. Every method that executes SQL is overridden below.
+type bindingConn struct {
+	*stdlib.Conn
+
+	binder dialect.TransactionBinder
+
+	// Transaction tracking (only used to reject a different binding
+	// inside a transaction). Touched only by the goroutine database/sql
+	// handed the connection to.
+	inTx      bool
+	txBound   bool
+	txBinding dialect.TransactionBinding
+
+	// explicit holds statements prepared through PrepareContext.
+	explicit map[string]*pgconn.StatementDescription
+	// statements caches named server-side statements (cache_statement).
+	statements *sdCache
+	// descriptions caches unnamed statement descriptions (cache_describe).
+	descriptions *sdCache
+
+	// Reused query builders (a conn is used by one goroutine at a time).
+	eqb, beqb pgx.ExtendedQueryBuilder
+}
+
+// UnboundPgxConn implements UnboundConn.
+func (c *bindingConn) UnboundPgxConn() *pgx.Conn { return c.Conn.Conn() }
+
+// UnboundStdlibConn implements UnboundConn.
+func (c *bindingConn) UnboundStdlibConn() *stdlib.Conn { return c.Conn }
+
+func (c *bindingConn) pgx() *pgx.Conn { return c.Conn.Conn() }
+
+// syncTxState resets tracking when the server reports no open transaction
+// (after COMMIT/ROLLBACK, including ones sent as raw SQL).
+func (c *bindingConn) syncTxState() {
+	if c.pgx().PgConn().TxStatus() == 'I' {
+		c.inTx, c.txBound, c.txBinding = false, false, dialect.TransactionBinding{}
+		return
+	}
+	c.inTx = true
+}
+
+// bindingFor resolves the binding for ctx and checks it against the open
+// transaction's binding, if any.
+func (c *bindingConn) bindingFor(ctx context.Context) (dialect.TransactionBinding, error) {
+	b, err := c.binder(ctx)
+	if err != nil {
+		return dialect.TransactionBinding{}, err
+	}
+	c.syncTxState()
+	if c.inTx {
+		if c.txBound {
+			if !b.Equal(c.txBinding) {
+				return dialect.TransactionBinding{}, ErrBindingChangedInTransaction
+			}
+		} else {
+			c.txBound, c.txBinding = true, b
+		}
+	}
+	return b, nil
+}
+
+func namedArgs(argsV []driver.NamedValue) []any {
+	args := make([]any, len(argsV))
+	for i, v := range argsV {
+		args[i] = v.Value
+	}
+	return args
+}
+
+func retryable(err error) error {
+	if err != nil && pgconn.SafeToRetry(err) {
+		return driver.ErrBadConn
+	}
+	return err
+}
+
+// bindingError marks a failure of the binding statement itself, as
+// opposed to the caller's statement.
+func bindingError(err error) error {
+	return fmt.Errorf("apply transaction binding: %w", err)
+}
+
+// ExecContext implements driver.ExecerContext.
+func (c *bindingConn) ExecContext(ctx context.Context, query string, argsV []driver.NamedValue) (driver.Result, error) {
+	b, err := c.bindingFor(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if b.IsZero() {
+		return c.Conn.ExecContext(ctx, query, argsV)
+	}
+
+	_, explicitStmt := c.explicit[query]
+	if len(argsV) == 0 && !explicitStmt {
+		// pgx runs argument-less Exec as a simple query, which may hold
+		// several statements; the extended protocol takes one at a time.
+		if stmts := splitStatements(query); len(stmts) > 1 {
+			tag, multiErr := c.execMultiStatement(ctx, b, stmts)
+			if multiErr != nil {
+				return nil, retryable(multiErr)
+			}
+			return driver.RowsAffected(tag.RowsAffected()), nil
+		}
+	}
+
+	tag, err := c.execBound(ctx, b, query, namedArgs(argsV))
+	if err != nil && b.Global && !c.inTx && cannotRunInTransaction(err) {
+		// VACUUM, CREATE INDEX CONCURRENTLY, ... cannot share an implicit
+		// transaction with the binding. A match-all context may send them
+		// alone: with no binding the fail-closed policy shows no rows, and
+		// such statements do not read rows anyway.
+		return c.Conn.ExecContext(ctx, query, argsV)
+	}
+	if err != nil {
+		return nil, retryable(err)
+	}
+	return driver.RowsAffected(tag.RowsAffected()), nil
+}
+
+// execBound runs one statement as a {binding; statement} pipeline.
+func (c *bindingConn) execBound(
+	ctx context.Context, b dialect.TransactionBinding, query string, args []any,
+) (pgconn.CommandTag, error) {
+	p, rr, err := c.runPipeline(ctx, b, query, args, false)
+	if err != nil {
+		return pgconn.CommandTag{}, err
+	}
+	tag, execErr := rr.Close()
+	if finishErr := finishPipeline(p); execErr == nil {
+		execErr = finishErr
+	}
+	if execErr != nil {
+		c.invalidate(query, execErr)
+		return pgconn.CommandTag{}, execErr
+	}
+	return tag, nil
+}
+
+// ErrTransactionControlInBoundExec is returned for a multi-statement Exec
+// under a tenancy binding that contains transaction control (BEGIN, COMMIT,
+// ROLLBACK, SAVEPOINT, ...): statements after it would run outside the
+// bound transaction.
+var ErrTransactionControlInBoundExec = errors.New(
+	"dialect/postgres: multi-statement Exec under a tenancy binding must not contain transaction control")
+
+// cannotRunInTransaction reports SQLSTATE 25001 (active_sql_transaction):
+// the statement refuses to run inside a transaction block or pipeline.
+func cannotRunInTransaction(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "25001"
+}
+
+// execMultiStatement runs an argument-less multi-statement query under the
+// binding, one statement at a time, each as a {binding; statement}
+// pipeline, inside one transaction: the caller's open transaction, or one
+// opened here and committed (rolled back on error), matching the atomicity
+// of a multi-statement simple query. Transaction control inside the text is
+// refused. Like pgx, the last statement's command tag is returned.
+func (c *bindingConn) execMultiStatement(
+	ctx context.Context, b dialect.TransactionBinding, stmts []string,
+) (pgconn.CommandTag, error) {
+	for _, stmt := range stmts {
+		if isTransactionControl(stmt) {
+			return pgconn.CommandTag{}, ErrTransactionControlInBoundExec
+		}
+	}
+	pgxConn := c.pgx()
+	ownTx := pgxConn.PgConn().TxStatus() == 'I'
+	if ownTx {
+		if err := c.beginPipelined(ctx, "BEGIN", b); err != nil {
+			return pgconn.CommandTag{}, err
+		}
+	}
+
+	var tag pgconn.CommandTag
+	var err error
+	for _, stmt := range stmts {
+		if tag, err = c.execBound(ctx, b, stmt, nil); err != nil {
+			break
+		}
+	}
+	if ownTx {
+		end := sqlCommit
+		if err != nil {
+			end = sqlRollback
+		}
+		endCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), endTransactionTimeout)
+		if _, endErr := pgxConn.Exec(endCtx, end); err == nil {
+			err = endErr
+		}
+		cancel()
+		c.syncTxState()
+	}
+	return tag, err
+}
+
+const (
+	sqlCommit   = "COMMIT"
+	sqlRollback = "ROLLBACK"
+)
+
+// endTransactionTimeout bounds the COMMIT/ROLLBACK sent after a
+// multi-statement Exec, even when the caller's context is already done.
+const endTransactionTimeout = 5 * time.Second
+
+// QueryContext implements driver.QueryerContext.
+func (c *bindingConn) QueryContext(ctx context.Context, query string, argsV []driver.NamedValue) (driver.Rows, error) {
+	b, err := c.bindingFor(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if b.IsZero() {
+		return c.Conn.QueryContext(ctx, query, argsV)
+	}
+
+	p, rr, err := c.runPipeline(ctx, b, query, namedArgs(argsV), true)
+	if err != nil {
+		return nil, retryable(err)
+	}
+	src := &resultRows{rr: rr}
+	r := &boundRows{typeMap: c.pgx().TypeMap(), rows: src, onClose: func() error {
+		finishErr := finishPipeline(p)
+		c.invalidate(query, finishErr)
+		return finishErr
+	}}
+	// Preload the first row so database/sql knows the columns (as stdlib).
+	more := src.Next()
+	if err = src.Err(); err != nil {
+		_ = r.Close()
+		c.invalidate(query, err)
+		return nil, err
+	}
+	r.skipNext, r.skipNextMore = true, more
+	return r, nil
+}
+
+func (c *bindingConn) mode() pgx.QueryExecMode { return c.pgx().Config().DefaultQueryExecMode }
+
+// runPipeline sends {binding; statement} in one extended-protocol pipeline
+// with a single Sync and returns the statement's result reader. The caller
+// must read it and then call finishPipeline.
+func (c *bindingConn) runPipeline(
+	ctx context.Context, b dialect.TransactionBinding, query string, args []any, rows bool,
+) (*pgconn.Pipeline, *pgconn.ResultReader, error) {
+	var sd *pgconn.StatementDescription
+	var named bool
+	var err error
+	_, explicitStmt := c.explicit[query]
+	if rows || len(args) > 0 || explicitStmt {
+		if sd, named, err = c.describe(ctx, query); err != nil {
+			return nil, nil, err
+		}
+	}
+	// An argument-less Exec is sent unnamed without a describe (like pgx,
+	// which sends it as a simple query): it needs no parameter types or
+	// result formats, and it may turn out to hold several statements.
+
+	typeMap := c.pgx().TypeMap()
+	eqb := &c.eqb
+	if err = eqb.Build(typeMap, sd, args); err != nil {
+		return nil, nil, err
+	}
+	resultFormats := eqb.ResultFormats
+	if rows && sd != nil {
+		resultFormats = make([]int16, len(sd.Fields))
+		for i := range sd.Fields {
+			resultFormats[i] = databaseSQLResultFormats[sd.Fields[i].DataTypeOID]
+		}
+	}
+
+	sendBinding, err := c.prepareBinding(ctx, b)
+	if err != nil {
+		return nil, nil, err
+	}
+	p := c.pgx().PgConn().StartPipeline(ctx)
+	sendBinding(p)
+	switch {
+	case named:
+		p.SendQueryStatement(sd, eqb.ParamValues, eqb.ParamFormats, resultFormats)
+	case sd != nil:
+		p.SendQueryParams(query, eqb.ParamValues, sd.ParamOIDs, eqb.ParamFormats, resultFormats)
+	default:
+		p.SendQueryParams(query, eqb.ParamValues, nil, eqb.ParamFormats, resultFormats)
+	}
+	if err = p.Sync(); err != nil {
+		_ = p.Close()
+		return nil, nil, err
+	}
+
+	if err = readResult(p); err != nil {
+		_ = finishPipeline(p)
+		return nil, nil, bindingError(err)
+	}
+	res, err := p.GetResults()
+	if err != nil {
+		_ = finishPipeline(p)
+		return nil, nil, err
+	}
+	rr, ok := res.(*pgconn.ResultReader)
+	if !ok {
+		_ = finishPipeline(p)
+		return nil, nil, fmt.Errorf("dialect/postgres: unexpected pipeline result %T", res)
+	}
+	return p, rr, nil
+}
+
+// prepareBinding prepares the binding statement for a pipeline. In the caching modes it is
+// described once per connection (a named server statement in
+// cache_statement mode). In the others it is sent unnamed with untyped text
+// parameters, so it never costs an extra describe round trip.
+//
+// It runs any describe round trip immediately, so it must be called before
+// the pipeline is started; the returned function queues the statement.
+func (c *bindingConn) prepareBinding(
+	ctx context.Context, b dialect.TransactionBinding,
+) (func(p *pgconn.Pipeline), error) {
+	var bsd *pgconn.StatementDescription
+	var named bool
+	var err error
+	if m := c.mode(); m == pgx.QueryExecModeCacheStatement || m == pgx.QueryExecModeCacheDescribe {
+		if bsd, named, err = c.describe(ctx, b.SQL); err != nil {
+			return nil, bindingError(err)
+		}
+	}
+	beqb := &c.beqb
+	if err = beqb.Build(c.pgx().TypeMap(), bsd, b.Args); err != nil {
+		return nil, bindingError(err)
+	}
+	return func(p *pgconn.Pipeline) {
+		switch {
+		case named:
+			p.SendQueryStatement(bsd, beqb.ParamValues, beqb.ParamFormats, beqb.ResultFormats)
+		case bsd != nil:
+			p.SendQueryParams(b.SQL, beqb.ParamValues, bsd.ParamOIDs, beqb.ParamFormats, beqb.ResultFormats)
+		default:
+			p.SendQueryParams(b.SQL, beqb.ParamValues, nil, beqb.ParamFormats, beqb.ResultFormats)
+		}
+	}, nil
+}
+
+// readResult reads and closes the next ResultReader of p.
+func readResult(p *pgconn.Pipeline) error {
+	res, err := p.GetResults()
+	if err != nil {
+		return err
+	}
+	rr, ok := res.(*pgconn.ResultReader)
+	if !ok {
+		return fmt.Errorf("dialect/postgres: unexpected pipeline result %T", res)
+	}
+	_, err = rr.Close()
+	return err
+}
+
+// finishPipeline drains p up to its Sync and closes it.
+func finishPipeline(p *pgconn.Pipeline) error {
+	var firstErr error
+	for {
+		res, err := p.GetResults()
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if res == nil {
+			break
+		}
+		if rr, ok := res.(*pgconn.ResultReader); ok {
+			if _, cerr := rr.Close(); cerr != nil && firstErr == nil {
+				firstErr = cerr
+			}
+			continue
+		}
+		if _, ok := res.(*pgconn.PipelineSync); ok {
+			break
+		}
+	}
+	if err := p.Close(); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	return firstErr
+}
+
+// describe returns the statement description to use for query, mirroring
+// pgx's per-mode behaviour. named reports a server-side named statement.
+func (c *bindingConn) describe(ctx context.Context, query string) (*pgconn.StatementDescription, bool, error) {
+	if sd, ok := c.explicit[query]; ok {
+		return sd, true, nil
+	}
+	switch c.mode() {
+	case pgx.QueryExecModeCacheStatement:
+		if sd := c.statements.get(query); sd != nil {
+			return sd, true, nil
+		}
+		sd, err := c.pgx().Prepare(ctx, boundStatementName(query), query)
+		if err != nil {
+			return nil, false, err
+		}
+		if evicted := c.statements.put(query, sd); evicted != nil {
+			_ = c.pgx().Deallocate(ctx, evicted.Name)
+		}
+		return sd, true, nil
+	case pgx.QueryExecModeCacheDescribe:
+		if sd := c.descriptions.get(query); sd != nil {
+			return sd, false, nil
+		}
+		sd, err := c.pgx().PgConn().Prepare(ctx, "", query, nil)
+		if err != nil {
+			return nil, false, err
+		}
+		c.descriptions.put(query, sd)
+		return sd, false, nil
+	case pgx.QueryExecModeDescribeExec:
+		sd, err := c.pgx().PgConn().Prepare(ctx, "", query, nil)
+		return sd, false, err
+	case pgx.QueryExecModeExec, pgx.QueryExecModeSimpleProtocol:
+		// Simple-protocol connections send bound statements like exec mode:
+		// unnamed, untyped text parameters and text results, which is what
+		// the simple protocol produces, and never as SQL literals.
+		return nil, false, nil
+	default:
+		return nil, false, nil
+	}
+}
+
+// invalidate drops cached descriptions after an error, as pgx does, so a
+// schema change ("cached plan must not change result type") recovers.
+func (c *bindingConn) invalidate(query string, err error) {
+	if err == nil {
+		return
+	}
+	if sd := c.statements.remove(query); sd != nil {
+		_ = c.pgx().Deallocate(context.Background(), sd.Name)
+	}
+	c.descriptions.remove(query)
+}
+
+func boundStatementName(query string) string {
+	sum := sha256.Sum256([]byte(query))
+	return "frame_bound_" + hex.EncodeToString(sum[:12])
+}
+
+// BeginTx implements driver.ConnBeginTx.
+func (c *bindingConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	b, err := c.binder(ctx)
+	if err != nil {
+		return nil, err
+	}
+	beginSQL, err := beginStatement(opts)
+	if err != nil {
+		return nil, err
+	}
+	if err = c.begin(ctx, beginSQL, b); err != nil {
+		return nil, err
+	}
+	c.inTx, c.txBound, c.txBinding = true, true, b
+	return &bindingTx{conn: c, ctx: ctx}, nil
+}
+
+// begin sends BEGIN, with the binding appended as one simple query when
+// there is one.
+func (c *bindingConn) begin(ctx context.Context, beginSQL string, b dialect.TransactionBinding) error {
+	pgxConn := c.pgx()
+	if b.IsZero() {
+		_, err := pgxConn.Exec(ctx, beginSQL)
+		return retryable(err)
+	}
+	return c.beginPipelined(ctx, beginSQL, b)
+}
+
+// beginPipelined sends {BEGIN; binding} as one extended-protocol pipeline,
+// so the binding can be a prepared statement.
+func (c *bindingConn) beginPipelined(ctx context.Context, beginSQL string, b dialect.TransactionBinding) error {
+	pgxConn := c.pgx()
+	sendBinding, err := c.prepareBinding(ctx, b)
+	if err != nil {
+		return err
+	}
+	p := pgxConn.PgConn().StartPipeline(ctx)
+	p.SendQueryParams(beginSQL, nil, nil, nil, nil)
+	sendBinding(p)
+	err = p.Sync()
+	if err == nil {
+		err = readResult(p)
+		if err == nil {
+			if bindErr := readResult(p); bindErr != nil {
+				err = bindingError(bindErr)
+			}
+		}
+	}
+	if finishErr := finishPipeline(p); err == nil {
+		err = finishErr
+	}
+	if err != nil {
+		if pgxConn.PgConn().TxStatus() != 'I' {
+			_, _ = pgxConn.Exec(context.WithoutCancel(ctx), sqlRollback)
+		}
+		return retryable(fmt.Errorf("begin bound transaction: %w", err))
+	}
+	return nil
+}
+
+// Begin implements driver.Conn.
+func (c *bindingConn) Begin() (driver.Tx, error) {
+	return c.BeginTx(context.Background(), driver.TxOptions{})
+}
+
+// beginStatement renders BEGIN with database/sql transaction options.
+func beginStatement(opts driver.TxOptions) (string, error) {
+	var sb strings.Builder
+	sb.WriteString("BEGIN")
+	switch sql.IsolationLevel(opts.Isolation) {
+	case sql.LevelDefault:
+	case sql.LevelReadUncommitted:
+		sb.WriteString(" ISOLATION LEVEL READ UNCOMMITTED")
+	case sql.LevelReadCommitted:
+		sb.WriteString(" ISOLATION LEVEL READ COMMITTED")
+	case sql.LevelRepeatableRead, sql.LevelSnapshot:
+		sb.WriteString(" ISOLATION LEVEL REPEATABLE READ")
+	case sql.LevelSerializable:
+		sb.WriteString(" ISOLATION LEVEL SERIALIZABLE")
+	case sql.LevelWriteCommitted, sql.LevelLinearizable:
+		return "", fmt.Errorf("dialect/postgres: unsupported isolation: %v", opts.Isolation)
+	default:
+		return "", fmt.Errorf("dialect/postgres: unsupported isolation: %v", opts.Isolation)
+	}
+	if opts.ReadOnly {
+		sb.WriteString(" READ ONLY")
+	}
+	return sb.String(), nil
+}
+
+type bindingTx struct {
+	conn *bindingConn
+	ctx  context.Context //nolint:containedctx // database/sql's Tx API has no ctx on Commit/Rollback
+}
+
+func (t *bindingTx) end(stmt string) error {
+	tag, err := t.conn.pgx().Exec(context.WithoutCancel(t.ctx), stmt)
+	t.conn.syncTxState()
+	if err != nil {
+		return err
+	}
+	if stmt == sqlCommit && tag.String() == sqlRollback {
+		return pgx.ErrTxCommitRollback
+	}
+	return nil
+}
+
+func (t *bindingTx) Commit() error   { return t.end(sqlCommit) }
+func (t *bindingTx) Rollback() error { return t.end(sqlRollback) }
+
+// PrepareContext implements driver.ConnPrepareContext. The statement is
+// prepared on the connection; executions go through the binding-aware
+// Exec/Query paths. pgx resolves the statement name as SQL.
+func (c *bindingConn) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
+	name := fmt.Sprintf("frame_stmt_%d", stmtSeq.Add(1))
+	sd, err := c.pgx().Prepare(ctx, name, query)
+	if err != nil {
+		return nil, retryable(err)
+	}
+	c.explicit[name] = sd
+	return &bindingStmt{conn: c, name: name, numInput: len(sd.ParamOIDs)}, nil
+}
+
+// Prepare implements driver.Conn.
+func (c *bindingConn) Prepare(query string) (driver.Stmt, error) {
+	return c.PrepareContext(context.Background(), query)
+}
+
+type bindingStmt struct {
+	conn     *bindingConn
+	name     string
+	numInput int
+}
+
+func (s *bindingStmt) Close() error {
+	delete(s.conn.explicit, s.name)
+	return s.conn.pgx().Deallocate(context.Background(), s.name)
+}
+
+func (s *bindingStmt) NumInput() int { return s.numInput }
+
+func (s *bindingStmt) Exec(args []driver.Value) (driver.Result, error) {
+	return s.ExecContext(context.Background(), valuesToNamed(args))
+}
+
+func (s *bindingStmt) Query(args []driver.Value) (driver.Rows, error) {
+	return s.QueryContext(context.Background(), valuesToNamed(args))
+}
+
+func (s *bindingStmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
+	return s.conn.ExecContext(ctx, s.name, args)
+}
+
+func (s *bindingStmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
+	return s.conn.QueryContext(ctx, s.name, args)
+}
+
+func valuesToNamed(args []driver.Value) []driver.NamedValue {
+	out := make([]driver.NamedValue, len(args))
+	for i, v := range args {
+		out[i] = driver.NamedValue{Ordinal: i + 1, Value: v}
+	}
+	return out
+}
+
+// resultRows adapts a *pgconn.ResultReader to rowSource.
+type resultRows struct {
+	rr     *pgconn.ResultReader
+	err    error
+	closed bool
+}
+
+func (r *resultRows) FieldDescriptions() []pgconn.FieldDescription { return r.rr.FieldDescriptions() }
+
+func (r *resultRows) Next() bool {
+	if r.closed {
+		return false
+	}
+	if r.rr.NextRow() {
+		return true
+	}
+	r.Close()
+	return false
+}
+
+func (r *resultRows) RawValues() [][]byte { return r.rr.Values() }
+
+func (r *resultRows) Err() error { return r.err }
+
+func (r *resultRows) Close() {
+	if r.closed {
+		return
+	}
+	r.closed = true
+	_, r.err = r.rr.Close()
+}
+
+// sdCache is a small LRU of statement descriptions keyed by SQL.
+type sdCache struct {
+	capacity int
+	order    *list.List
+	items    map[string]*list.Element
+}
+
+type sdEntry struct {
+	sql string
+	sd  *pgconn.StatementDescription
+}
+
+func newSDCache(capacity int) *sdCache {
+	return &sdCache{capacity: capacity, order: list.New(), items: map[string]*list.Element{}}
+}
+
+func (c *sdCache) get(sql string) *pgconn.StatementDescription {
+	if el, ok := c.items[sql]; ok {
+		c.order.MoveToFront(el)
+		return entryOf(el).sd
+	}
+	return nil
+}
+
+func entryOf(el *list.Element) *sdEntry {
+	e, _ := el.Value.(*sdEntry)
+	return e
+}
+
+// put stores sd and returns an evicted description, if any.
+func (c *sdCache) put(sql string, sd *pgconn.StatementDescription) *pgconn.StatementDescription {
+	if el, ok := c.items[sql]; ok {
+		entryOf(el).sd = sd
+		c.order.MoveToFront(el)
+		return nil
+	}
+	c.items[sql] = c.order.PushFront(&sdEntry{sql: sql, sd: sd})
+	if c.order.Len() <= c.capacity {
+		return nil
+	}
+	oldest := c.order.Back()
+	c.order.Remove(oldest)
+	entry := entryOf(oldest)
+	delete(c.items, entry.sql)
+	return entry.sd
+}
+
+func (c *sdCache) remove(sql string) *pgconn.StatementDescription {
+	el, ok := c.items[sql]
+	if !ok {
+		return nil
+	}
+	c.order.Remove(el)
+	delete(c.items, sql)
+	return entryOf(el).sd
+}
+
+var (
+	_ driver.Connector          = (*bindingConnector)(nil)
+	_ driver.ExecerContext      = (*bindingConn)(nil)
+	_ driver.QueryerContext     = (*bindingConn)(nil)
+	_ driver.ConnBeginTx        = (*bindingConn)(nil)
+	_ driver.ConnPrepareContext = (*bindingConn)(nil)
+	_ driver.SessionResetter    = (*bindingConn)(nil)
+	_ driver.NamedValueChecker  = (*bindingConn)(nil)
+	_ driver.Pinger             = (*bindingConn)(nil)
+	_ driver.StmtExecContext    = (*bindingStmt)(nil)
+	_ driver.StmtQueryContext   = (*bindingStmt)(nil)
+	_ UnboundConn               = (*bindingConn)(nil)
+)

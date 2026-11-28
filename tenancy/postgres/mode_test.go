@@ -13,19 +13,13 @@ import (
 	"gorm.io/gorm"
 )
 
-// fakeConn records session exec calls for unit tests without Postgres.
-type fakeConn struct {
-	execs []string
-	err   error
-}
-
-func (f *fakeConn) Exec(_ context.Context, sql string, _ ...any) error {
-	f.execs = append(f.execs, sql)
-	return f.err
-}
-
 type hookCapture struct {
-	acquire dialect.AcquireHook
+	binder dialect.TransactionBinder
+}
+
+func (h *hookCapture) RegisterTransactionBinder(fn dialect.TransactionBinder) error {
+	h.binder = fn
+	return nil
 }
 
 func (h *hookCapture) Name() string { return "stub" }
@@ -40,11 +34,8 @@ func (h *hookCapture) OpenConnection(
 	closeFn := func() error { return err }
 	return nil, nil, closeFn, err
 }
-func (h *hookCapture) QuoteIdentifier(s string) string { return s }
-func (h *hookCapture) RegisterAcquireHook(hook dialect.AcquireHook) error {
-	h.acquire = hook
-	return nil
-}
+func (h *hookCapture) QuoteIdentifier(s string) string               { return s }
+func (h *hookCapture) RegisterAcquireHook(dialect.AcquireHook) error { return nil }
 func (h *hookCapture) RegisterReleaseHook(dialect.ReleaseHook) error { return nil }
 func (h *hookCapture) AdvisoryLock(context.Context, *gorm.DB, int64) (func(), error) {
 	return func() {}, nil
@@ -62,63 +53,66 @@ func TestBeforeAcquireSecureModes(t *testing.T) {
 
 	ad := &hookCapture{}
 	require.NoError(t, p.WireAdapter(ad))
-	require.NotNil(t, ad.acquire)
-	acq := ad.acquire
+	require.NotNil(t, ad.binder)
+	bind := ad.binder
 
 	// Missing claims → ErrClaimsRequired
-	err := acq(context.Background(), &fakeConn{})
+	_, err := bind(context.Background())
 	require.ErrorIs(t, err, tenancy.ErrClaimsRequired)
 
-	// Bindable claims → bind
-	ctx := tenancy.WithClaims(context.Background(), &tenancy.Claims{
+	// Bindable claims → transaction-local bind
+	b, err := bind(tenancy.WithClaims(context.Background(), &tenancy.Claims{
 		TenantID: "t1", PartitionIDs: []string{"p1"},
-	})
-	conn := &fakeConn{}
-	require.NoError(t, acq(ctx, conn))
-	require.NotEmpty(t, conn.execs)
+	}))
+	require.NoError(t, err)
+	require.Contains(t, b.SQL, "true)", "binding must be transaction-local (is_local = true)")
+	require.False(t, b.Global)
+	require.Equal(t, []any{"t1", "p1"}, b.Args)
 
 	// Bare Skip → ErrSkipNotPermitted
-	ctx = tenancy.WithSkipEnforcement(context.Background())
-	err = acq(ctx, &fakeConn{})
+	_, err = bind(tenancy.WithSkipEnforcement(context.Background()))
 	require.ErrorIs(t, err, tenancy.ErrSkipNotPermitted)
 
 	// Partition-only → ErrTenantIDRequired
-	ctx = tenancy.WithClaims(context.Background(), &tenancy.Claims{PartitionIDs: []string{"p1"}})
-	err = acq(ctx, &fakeConn{})
+	_, err = bind(tenancy.WithClaims(context.Background(), &tenancy.Claims{PartitionIDs: []string{"p1"}}))
 	require.ErrorIs(t, err, tenancy.ErrTenantIDRequired)
 
 	// Tenant-wide (empty partitions) allowed
-	ctx = tenancy.WithClaims(context.Background(), &tenancy.Claims{TenantID: "t1"})
-	require.NoError(t, acq(ctx, &fakeConn{}))
+	b, err = bind(tenancy.WithClaims(context.Background(), &tenancy.Claims{TenantID: "t1"}))
+	require.NoError(t, err)
+	require.False(t, b.IsZero())
 
 	// Scoped SystemPrincipal without user claims
-	ctx = tenancy.WithSystemPrincipal(context.Background(), tenancy.SystemPrincipal{
+	b, err = bind(tenancy.WithSystemPrincipal(context.Background(), tenancy.SystemPrincipal{
 		ServiceName: "job", TenantID: "t9", PartitionIDs: []string{"p9"},
-	})
-	conn = &fakeConn{}
-	require.NoError(t, acq(ctx, conn))
-	require.NotEmpty(t, conn.execs)
+	}))
+	require.NoError(t, err)
+	require.Equal(t, []any{"t9", "p9"}, b.Args)
 
 	// AllowGlobal without allowlist → denied
-	ctx = tenancy.WithSystemPrincipal(context.Background(), tenancy.SystemPrincipal{
+	_, err = bind(tenancy.WithSystemPrincipal(context.Background(), tenancy.SystemPrincipal{
 		ServiceName: "evil", AllowGlobal: true, Reason: "migration",
-	})
-	err = acq(ctx, &fakeConn{})
+	}))
 	require.ErrorIs(t, err, tenancy.ErrAllowGlobalDenied)
 
-	// AllowGlobal with allowlisted service
-	ctx = tenancy.WithSystemPrincipal(context.Background(), tenancy.SystemPrincipal{
+	// AllowGlobal with allowlisted service → explicit global marker
+	b, err = bind(tenancy.WithSystemPrincipal(context.Background(), tenancy.SystemPrincipal{
 		ServiceName: "admin-svc", AllowGlobal: true, Reason: "export",
-	})
-	require.NoError(t, acq(ctx, &fakeConn{}))
+	}))
+	require.NoError(t, err)
+	require.True(t, b.Global)
+	require.Contains(t, b.SQL, "app.tenancy_global', '1', true")
 
 	// Framework migration marker authorizes AllowGlobal
-	ctx = tenancy.WithFrameworkMigration(context.Background())
-	require.NoError(t, acq(ctx, &fakeConn{}))
+	b, err = bind(tenancy.WithFrameworkMigration(context.Background()))
+	require.NoError(t, err)
+	require.True(t, b.Global)
 
-	// FailOpen still allows missing claims
+	// FailOpen still allows missing claims (match-all via the global marker)
 	pOpen := tenpg.New(tenpg.WithSecurityMode(tenancy.ModeFailOpen))
 	ad2 := &hookCapture{}
 	require.NoError(t, pOpen.WireAdapter(ad2))
-	require.NoError(t, ad2.acquire(context.Background(), &fakeConn{}))
+	b, err = ad2.binder(context.Background())
+	require.NoError(t, err)
+	require.True(t, b.Global)
 }

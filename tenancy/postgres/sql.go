@@ -1,40 +1,59 @@
 // Package postgres provides the Postgres concrete tenancy.Provider.
 // It installs Row-Level Security policies at migration time and binds
-// per-request tenancy state via pgxpool PrepareConn / AfterRelease
-// hooks. Combined, application code never references tenant_id or
-// partition_id directly.
+// per-request tenancy state transaction-locally with every statement.
+// Application code never references tenant_id or partition_id directly.
 package postgres
 
 // appTenancyMatchesFn is the Postgres-side helper installed once per
-// database. It reads the app.tenant_id and app.partition_id session
-// variables set by the per-acquire hook and answers whether a row is
-// visible to the current principal.
+// database. It reads the transaction-local settings applied by the
+// provider's binder with every statement:
 //
-//   - tenant_id is single-valued: row matches when the row's tenant
-//     equals the setting, or the setting is empty (no claims in
-//     context, system services, migrations, or Skip — same default).
-//   - partition_id is a comma-separated list: row matches when the
-//     row's partition appears in the list, or the setting is empty.
-//     Principals that legitimately span multiple partitions thus see
-//     rows from every partition they belong to without any application
-//     code awareness.
+//   - app.tenancy_global = '1' (match-all contexts: authorized AllowGlobal,
+//     Frame migrations, FailOpen without claims or with Skip): every row.
+//   - otherwise the row's tenant must equal app.tenant_id, and, when
+//     app.partition_id is set, its partition must appear in that
+//     comma-separated list (empty partition list = the whole tenant).
 //
-// Intentionally not fail-closed: missing tenancy in context must not
-// error and must not hide rows. Enforcement applies only when claims
-// are bound (unless Skip).
+// Fail-closed: with neither a tenant nor the global marker set, no row is
+// visible. Anything that runs outside the binder (an unbound connection,
+// statements after a stray COMMIT) therefore sees nothing instead of
+// everything.
 const appTenancyMatchesFn = `
 CREATE OR REPLACE FUNCTION app_tenancy_matches(
     row_tenant_id text,
     row_partition_id text
 ) RETURNS boolean AS $$
 BEGIN
+    IF current_setting('app.tenancy_global', true) = '1' THEN
+        RETURN true;
+    END IF;
+    RETURN coalesce(current_setting('app.tenant_id', true), '') <> ''
+    AND row_tenant_id = current_setting('app.tenant_id', true)
+    AND (
+        coalesce(current_setting('app.partition_id', true), '') = ''
+        OR row_partition_id = ANY(string_to_array(current_setting('app.partition_id', true), ','))
+    );
+END;
+$$ LANGUAGE plpgsql STABLE;
+`
+
+// appTenancyMatchesLegacyFn is the pre-v3.1 policy, kept behind
+// WithUnboundMatchAll for rollouts that still have old (session-binding)
+// pods: an unset tenant is match-all.
+const appTenancyMatchesLegacyFn = `
+CREATE OR REPLACE FUNCTION app_tenancy_matches(
+    row_tenant_id text,
+    row_partition_id text
+) RETURNS boolean AS $$
+BEGIN
+    IF current_setting('app.tenancy_global', true) = '1' THEN
+        RETURN true;
+    END IF;
     RETURN (
-        current_setting('app.tenant_id', true) IS NULL
-        OR current_setting('app.tenant_id', true) = ''
+        coalesce(current_setting('app.tenant_id', true), '') = ''
         OR row_tenant_id = current_setting('app.tenant_id', true)
     ) AND (
-        current_setting('app.partition_id', true) IS NULL
-        OR current_setting('app.partition_id', true) = ''
+        coalesce(current_setting('app.partition_id', true), '') = ''
         OR row_partition_id = ANY(string_to_array(current_setting('app.partition_id', true), ','))
     );
 END;

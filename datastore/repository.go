@@ -151,34 +151,28 @@ func (br *baseRepository[T]) ExtendFieldsAllowed(fields ...string) {
 	}
 }
 
-// IsFieldAllowed checks if a column name is safe to use in queries.
+// IsFieldAllowed reports whether column is exactly an allowed column name: a plain
+// identifier ("name") or a table-qualified one ("rosters.name") that is in the allow-list,
+// or whose column part is (for joined searches). Anything else - operators, placeholders,
+// spaces, quotes, comments - is rejected; filter keys such as "name = ?" are parsed by
+// data.CompileFilter, which calls this only with the column it extracted.
 func (br *baseRepository[T]) IsFieldAllowed(column string) error {
-	column = strings.TrimSpace(column)
+	column = strings.ToLower(strings.TrimSpace(column))
 	if column == "" {
 		return errors.New("column name cannot be empty")
 	}
-
-	// Fast path: most common case (single column, no spaces)
-	if !strings.ContainsRune(column, ' ') {
-		if _, ok := br.allowedFields[strings.ToLower(column)]; !ok {
-			return fmt.Errorf("invalid column name: %s", column)
-		}
+	if err := data.ValidateIdentifier(column); err != nil {
+		return fmt.Errorf("invalid column name: %s", column)
+	}
+	if _, ok := br.allowedFields[column]; ok {
 		return nil
 	}
-
-	// Fallback: multiple columns (e.g., sorting with direction: "name asc")
-	columns := strings.Fields(column) // better than Split(" ")
-	if len(columns) == 0 {
-		return errors.New("column name cannot be empty")
+	if _, bare, qualified := strings.Cut(column, "."); qualified {
+		if _, ok := br.allowedFields[bare]; ok {
+			return nil
+		}
 	}
-
-	// Only validate the first field, the second part may be := ?  e.g. name := ? we only need to validate name
-	first := strings.ToLower(columns[0])
-	if _, ok := br.allowedFields[first]; !ok {
-		return fmt.Errorf("invalid column name: %s", columns[0])
-	}
-
-	return nil
+	return fmt.Errorf("invalid column name: %s", column)
 }
 
 // GetByID retrieves an entity by its ID.

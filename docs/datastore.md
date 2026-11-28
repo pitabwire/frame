@@ -299,6 +299,53 @@ Frame's testcontainer-based integration tests work around this by
 creating a non-superuser role inside the test setup; see
 `tenancy/postgres/provider_test.go` for the pattern.
 
+## Search filters and ordering
+
+`BaseRepository.Search` and `data.SearchFunc` never pass caller strings to SQL. Every
+filter key, structured filter, `OrderBy` and `TimePeriod.Field` is parsed and rebuilt as a
+canonical predicate; values are always bound parameters. Anything that does not match is
+rejected with an error wrapping `data.ErrInvalidSearchFilter`.
+
+**String keys** (`WithSearchFiltersAndByValue`, `WithSearchFiltersOrByValue`) are exactly one
+predicate:
+
+| Form | Example |
+|------|---------|
+| bare column (means `= ?`) | `"status"` |
+| comparison | `"status = ?"`, `<>`, `!=`, `<`, `<=`, `>`, `>=` |
+| pattern | `"name ILIKE ?"`, `LIKE`, `NOT LIKE`, `NOT ILIKE` |
+| set | `"id IN ?"`, `"id IN (?)"`, `"id NOT IN ?"` |
+| null (value must be `""`/`nil`) | `"deleted_at IS NULL"`, `IS NOT NULL` |
+| jsonb path | `"properties ->> 'ref' ILIKE ?"`, `"properties -> 'a' ->> 'b' = ?"`, `"properties @> ?"` |
+| full text | `"searchable @@ websearch_to_tsquery('english', ?)"`, `plainto_tsquery`, `phraseto_tsquery`, `to_tsquery` |
+
+The column (the root of a jsonb path) must be allowed by the repository (`IsFieldAllowed`:
+the model's columns, `searchable`, and `ExtendFieldsAllowed`). `table.column` is accepted
+when it, or its column part, is allowed. Keywords are case-insensitive. Rejected: extra
+`AND`/`OR` terms, comments, `;`, quotes other than around a jsonb key or text-search config,
+literals, casts, sub-queries and any other function.
+
+**Structured filters** are preferred for new code:
+
+```go
+data.WithSearchFilters(
+    data.Filter{Column: "status", Operator: data.OpEq, Value: "active"},
+    data.Filter{Column: "properties ->> 'ref'", Operator: data.OpILike, Value: "r-%"},
+)
+data.WithSearchOrFilters(data.Filter{Column: "searchable", Operator: data.OpWebSearch, TextSearchConfig: "english", Value: q})
+```
+
+**Compound, code-constant predicates** (e.g. `parent_id IS NULL OR parent_id = ''`) go
+through `data.WithSearchClauses(gorm.Expr(...))`. These are not validated: never build them
+from request input.
+
+**Ordering:** `OrderBy` / `WithSearchOrderBy` accepts `column [ASC|DESC] [NULLS FIRST|LAST]`
+items separated by commas, columns checked as above.
+
+**Do not build keys from request input** without your own allow-list: `fmt.Sprintf("%s = ?",
+userKey)` is now safe from SQL injection (the key must be an allowed column), but it still lets
+callers filter on any model column; restrict which columns a request may filter on.
+
 ## API Reference (Key)
 
 - `manager.NewManager(ctx)`

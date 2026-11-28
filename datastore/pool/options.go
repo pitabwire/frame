@@ -106,7 +106,11 @@ func WithInsertBatchSize(insertBatchSize int) Option {
 	}
 }
 
-// WithPreparedStatements returns an Option to enable or disable the prepared statement cache.
+// WithPreparedStatements returns an Option to enable or disable the driver's
+// per-connection prepared statement cache. It only takes effect when the
+// simple protocol is not preferred; behind a transaction-mode pooler it needs
+// pooler support for protocol-level prepared statements (for PgBouncer,
+// max_prepared_statements > 0).
 func WithPreparedStatements(enabled bool) Option {
 	return func(o *Options) {
 		o.PreparedStatements = enabled

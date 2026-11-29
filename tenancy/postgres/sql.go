@@ -95,9 +95,9 @@ const (
 // is performed by the caller (via the dialect adapter's QuoteIdentifier):
 // these strings receive pre-quoted table names and policy expressions.
 const (
-	lockTable      = "LOCK TABLE %s IN ACCESS EXCLUSIVE MODE"
-	alterEnableRLS = "ALTER TABLE %s ENABLE ROW LEVEL SECURITY"
-	alterForceRLS  = "ALTER TABLE %s FORCE ROW LEVEL SECURITY"
+	lockTable      = "LOCK TABLE ONLY %s IN ACCESS EXCLUSIVE MODE"
+	alterEnableRLS = "ALTER TABLE ONLY %s ENABLE ROW LEVEL SECURITY"
+	alterForceRLS  = "ALTER TABLE ONLY %s FORCE ROW LEVEL SECURITY"
 	createPolicy   = "CREATE POLICY %s ON %s AS PERMISSIVE FOR ALL TO PUBLIC USING (%s) WITH CHECK (%s)"
 	alterPolicy    = "ALTER POLICY " + tenancyPolicyName + " ON %s TO PUBLIC USING (%s) WITH CHECK (%s)"
 	dropPolicy     = "DROP POLICY " + tenancyPolicyName + " ON %s"
@@ -118,7 +118,10 @@ SELECT c.oid::bigint AS rel_oid,
        pg_get_expr(p.polqual, p.polrelid) AS policy_using,
        pg_get_expr(p.polwithcheck, p.polrelid) AS policy_check,
        EXISTS (SELECT 1 FROM pg_policy s
-               WHERE s.polrelid = c.oid AND s.polname = '` + tenancyPolicyStaging + `') AS has_staging
+               WHERE s.polrelid = c.oid AND s.polname = '` + tenancyPolicyStaging + `') AS has_staging,
+       (SELECT string_agg(o.polname, ', ' ORDER BY o.polname) FROM pg_policy o
+        WHERE o.polrelid = c.oid AND o.polpermissive
+          AND o.polname NOT IN ('` + tenancyPolicyName + `', '` + tenancyPolicyStaging + `')) AS other_permissive
 FROM pg_class c
 LEFT JOIN pg_policy p ON p.polrelid = c.oid AND p.polname = '` + tenancyPolicyName + `'
 WHERE c.oid = to_regclass(?)`
@@ -147,9 +150,35 @@ SELECT p.prosrc AS body,
        pg_get_function_result(p.oid) AS returns,
        p.prosecdef AS security_definer,
        p.proisstrict AS strict,
+       p.proleakproof AS leakproof,
        p.proconfig IS NULL AS no_config
 FROM pg_proc p
 JOIN pg_language l ON l.oid = p.prolang
 WHERE p.proname = ?
   AND p.pronamespace = (SELECT oid FROM pg_namespace WHERE nspname = current_schema())
   AND pg_get_function_identity_arguments(p.oid) = ?`
+
+// inheritorsSQL lists every relation that inherits from the table, at any
+// depth: the partitions of a partitioned table (what pg_partition_tree
+// returns, minus the root) and plain inheritance children. A query on one
+// of them directly is not filtered by the parent's policy, so each needs
+// its own. Only relations that carry RLS (ordinary and partitioned tables)
+// are returned; others, such as foreign-table partitions, are reported
+// separately. Each name is rendered as regclass text, quoted and qualified
+// as needed. The parameter is the quoted table name.
+const inheritorsSQL = `
+WITH RECURSIVE tree(relid) AS (
+    SELECT to_regclass(?)::oid
+    UNION
+    SELECT i.inhrelid FROM pg_inherits i JOIN tree t ON i.inhparent = t.relid
+)
+SELECT c.oid::regclass::text AS name, c.relkind IN ('r', 'p') AS securable
+FROM tree t JOIN pg_class c ON c.oid = t.relid
+WHERE t.relid <> to_regclass(?)::oid
+ORDER BY c.oid`
+
+// installFunctionsLock is the transaction-level advisory lock key that
+// serializes helper-function replacement between concurrent installs:
+// CREATE OR REPLACE FUNCTION racing itself fails with "tuple concurrently
+// updated" or a duplicate pg_proc key.
+const installFunctionsLock int64 = 0x6672616d65746e66 // "frametnf"

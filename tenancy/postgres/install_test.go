@@ -166,6 +166,7 @@ func (s *ProviderTestSuite) TestReinstallRepairsDrift() {
 				"$$ SELECT true $$ LANGUAGE sql STABLE",
 			"matches replaced": "CREATE OR REPLACE FUNCTION app_tenancy_matches(row_tenant_id text, " +
 				"row_partition_id text) RETURNS boolean AS $$ SELECT true $$ LANGUAGE sql STABLE",
+			"bound leakproof": "ALTER FUNCTION app_tenancy_bound() LEAKPROOF",
 		}
 		for name, drift := range drifts {
 			t.Run(name, func(t *testing.T) {
@@ -195,6 +196,11 @@ func (s *ProviderTestSuite) TestReinstallRepairsDrift() {
 				for _, b := range bodies {
 					require.Contains(t, b, "current_setting('app.tenancy", "helper restored")
 				}
+				var leakproof int64
+				require.NoError(t, env.adminDB.Raw(`SELECT count(*) FROM pg_proc
+					WHERE proname IN ('app_tenancy_bound', 'app_tenancy_matches') AND proleakproof`).
+					Scan(&leakproof).Error)
+				require.Zero(t, leakproof, "helpers are not LEAKPROOF")
 
 				// The repaired state is stable: a further install is a no-op.
 				require.NoError(t, env.prov.Install(ctx, env.adminDB, rlsModels))

@@ -209,9 +209,34 @@ with readers or writers. A policy that differs, including one from an
 earlier Frame version, is changed with `ALTER POLICY`, or created under a
 staging name before the old one is dropped, in one transaction, so no
 session ever sees the table without the policy. That change takes ACCESS
-EXCLUSIVE on the table, as any policy DDL does. `app_tenancy_matches(tenant,
-partition)` is still installed for custom policies that call it. It applies
-the same rules, stamp included, but runs once per row.
+EXCLUSIVE on that table only, as any policy DDL does.
+
+Install compares policies by creating the wanted one on a temporary copy of
+the table's columns and reading it back. The migration role therefore needs
+the `TEMP` privilege on the database (granted to `PUBLIC` by default). Without
+it Install logs a warning and replaces every policy on every run: still
+correct, but it takes ACCESS EXCLUSIVE on each table each deploy.
+
+A query on a partition directly is not filtered by its parent's policy, so
+Install gives every relation that inherits from an enrolled table (its
+partitions at any depth, and plain inheritance children) the same RLS flags
+and policy. It re-checks them on every migrate, so a partition created since
+the last migrate is covered by the next one; until then it is not isolated.
+Partitions that cannot carry row-level security (foreign tables) are logged
+at Error.
+
+Postgres ORs PERMISSIVE policies, so any other permissive policy on an
+enrolled table or one of its partitions widens what Frame's policy admits
+and can void isolation. Install refuses them with
+`ErrPermissivePolicyConflict` and the migration fails. RESTRICTIVE policies
+only narrow access and are allowed. To keep a reviewed permissive policy,
+construct the provider with
+`tenpg.New(tenpg.WithAllowOtherPermissivePolicies(true))`; Install then
+logs each one at Error and continues.
+
+`app_tenancy_matches(tenant, partition)` is still installed for custom
+policies that call it. It applies the same rules, stamp included, but runs
+once per row.
 
 The Postgres dialect applies it at the `database/sql` driver level, so
 gorm (`Find`, `First`, `Count`, `Create`, `Update`, `Delete`), `Raw`/`Exec`,

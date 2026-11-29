@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -213,8 +214,9 @@ func (s *AdapterTestSuite) TestAdvisoryLockFailedUnlockDiscardsSession() {
 		release()
 		reject.Store(false)
 
-		require.Zero(t, advisoryLockHolders(t, dsn, lockID),
-			"a failed unlock must close the session holding the lock")
+		// The backend releases the lock as it exits, after the socket closes.
+		require.Eventually(t, func() bool { return advisoryLockHolders(t, dsn, lockID) == 0 },
+			2*time.Second, 20*time.Millisecond, "a failed unlock must close the session holding the lock")
 		var one int
 		require.NoError(t, sqlDB.QueryRowContext(t.Context(), "SELECT 1").Scan(&one),
 			"the pool must replace the discarded connection")

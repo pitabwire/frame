@@ -439,6 +439,9 @@ func discardSession(ctx context.Context, conn *sql.Conn) {
 			pgxConn = c.UnboundPgxConn()
 		case *stdlib.Conn:
 			pgxConn = c.Conn()
+		default:
+			util.Log(ctx).WithField("driver_conn", fmt.Sprintf("%T", driverConn)).
+				Error("dialect/postgres: unknown driver conn; advisory lock session may stay open until the pool closes")
 		}
 		if pgxConn != nil {
 			if closeErr := pgxConn.Close(ctx); closeErr != nil {

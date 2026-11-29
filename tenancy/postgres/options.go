@@ -45,3 +45,15 @@ func WithAllowOtherPermissivePolicies(allow bool) Option {
 		p.allowOtherPermissive = allow
 	}
 }
+
+// WithAllowUnsecurablePartitions lets Install proceed when an enrolled
+// table has a partition (or inheritance child) that cannot carry row-level
+// security, such as a foreign table. A query on such a partition directly
+// is not isolated. By default Install refuses it with
+// ErrUnsecurablePartition; with this option it logs each one at Error and
+// continues.
+func WithAllowUnsecurablePartitions(allow bool) Option {
+	return func(p *Provider) {
+		p.allowUnsecurablePartitions = allow
+	}
+}

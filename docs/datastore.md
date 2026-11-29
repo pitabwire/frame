@@ -222,8 +222,13 @@ Install gives every relation that inherits from an enrolled table (its
 partitions at any depth, and plain inheritance children) the same RLS flags
 and policy. It re-checks them on every migrate, so a partition created since
 the last migrate is covered by the next one; until then it is not isolated.
-Partitions that cannot carry row-level security (foreign tables) are logged
-at Error.
+The whole tree is read in one query and the wanted policy is rendered once
+per enrolled table, so a re-run costs about the same however many partitions
+there are. A partition that cannot carry row-level security (a foreign
+table) is not isolated when queried directly, so Install refuses it with
+`ErrUnsecurablePartition` and the migration fails. To accept one, construct
+the provider with `tenpg.New(tenpg.WithAllowUnsecurablePartitions(true))`;
+Install then logs it at Error and continues.
 
 Postgres ORs PERMISSIVE policies, so any other permissive policy on an
 enrolled table or one of its partitions widens what Frame's policy admits

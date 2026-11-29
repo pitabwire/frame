@@ -19,4 +19,8 @@ var (
 
 	// ErrForbidden indicates valid credentials that fail audience/issuer checks. Maps to 403.
 	ErrForbidden = errors.New("queue: forbidden")
+
+	// ErrSubscriberNotRunning rejects a push delivery to a subscriber that is
+	// not initialised or has been stopped. Maps to 503 so the pusher retries.
+	ErrSubscriberNotRunning = errors.New("queue: subscriber is not running")
 )

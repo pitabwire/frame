@@ -25,7 +25,12 @@ const (
 	subscriberReceiveErrorBackoffMaxDelay           = 30 * time.Second
 	subscriberReceiveErrorBackoffMaxConsecutiveErrs = 10
 	subscriberShutdownTimeout                       = time.Second
-	subscriberReopenTimeout                         = 30 * time.Second
+	// closeDrainTimeout bounds the wait for in-flight handlers when Close is
+	// given a context without a deadline.
+	closeDrainTimeout = 30 * time.Second
+	// drainPollInterval is how often Close checks for in-flight handlers.
+	drainPollInterval       = 10 * time.Millisecond
+	subscriberReopenTimeout = 30 * time.Second
 )
 
 type subscriber struct {
@@ -53,6 +58,12 @@ type subscriber struct {
 	// stopGen counts stops, so an Init that opened its subscription outside
 	// the lock can tell that Stop overtook it.
 	stopGen uint64
+	// runCtx, when set, is the context handlers run on. The manager sets it
+	// to its own lifetime context, which only Close cancels, so a cancelled
+	// receive context (SIGTERM) stops intake without cancelling handlers or
+	// shutting the subscription down before Close drains them. When nil,
+	// handlers run on the Init context.
+	runCtx context.Context
 
 	// mu guards subscription lifecycle transitions (create/recreate/shutdown).
 	// Holding it serialises Stop() against listen()'s context-cancel path and
@@ -287,12 +298,24 @@ func (s *subscriber) finishInit(
 	return unused, nil
 }
 
+// setRunContext sets the context handlers run on; see runCtx.
+func (s *subscriber) setRunContext(ctx context.Context) {
+	s.lifecycleMu.Lock()
+	s.runCtx = ctx
+	s.lifecycleMu.Unlock()
+}
+
 // startListenerLocked replaces any running listener with a new one. The new
-// listener's loop is bound to a child of ctx that Stop cancels; message
-// handlers still run on ctx so Stop does not abort in-flight work.
+// listener's receive loop is bound to a child of ctx that Stop cancels;
+// message handlers run on runCtx (or ctx) so Stop does not abort in-flight
+// work.
 func (s *subscriber) startListenerLocked(ctx context.Context) {
 	s.cancelListenerLocked()
 
+	jobCtx := s.runCtx
+	if jobCtx == nil {
+		jobCtx = ctx
+	}
 	lctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	gen := s.listenGen
@@ -301,7 +324,7 @@ func (s *subscriber) startListenerLocked(ctx context.Context) {
 
 	go func() {
 		defer close(done)
-		s.listen(ctx, lctx, gen)
+		s.listen(jobCtx, lctx, gen)
 	}()
 }
 
@@ -408,9 +431,12 @@ func (s *subscriber) recreateSubscriptionFor(ctx, lctx context.Context, gen uint
 	return nil
 }
 
-// stopFromListener runs when listener generation gen exits because its parent
-// context ended. It shuts the subscription down unless Stop or a re-Init has
-// already taken over.
+// stopFromListener runs when listener generation gen exits because its
+// receive context ended. Unless Stop or a re-Init has already taken over, it
+// retires the listener and, when handlers can no longer run either (ctx
+// ended), shuts the subscription down. While ctx is alive the subscription
+// is left open for Close, which drains in-flight handlers so their Acks
+// still reach the broker.
 func (s *subscriber) stopFromListener(ctx context.Context, gen uint64) error {
 	s.lifecycleMu.Lock()
 	defer s.lifecycleMu.Unlock()
@@ -421,6 +447,9 @@ func (s *subscriber) stopFromListener(ctx context.Context, gen uint64) error {
 	s.stopGen++
 	// This goroutine is the listener, so do not wait for it to exit.
 	_ = s.cancelListenerLocked()
+	if ctx.Err() == nil {
+		return nil
+	}
 
 	sctx, cancel := shutdownContext(ctx)
 	defer cancel()
@@ -441,6 +470,35 @@ func (s *subscriber) Metrics() SubscriberMetrics {
 
 func (s *subscriber) IsIdle() bool {
 	return s.metrics.IsIdle(s.loadState())
+}
+
+// cancelListener ends the listener and returns a channel closed once it has
+// exited (nil if none was running). The subscription stays open, so handlers
+// already running can still Ack; Stop shuts it down.
+func (s *subscriber) cancelListener() <-chan struct{} {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	s.stopGen++
+	return s.cancelListenerLocked()
+}
+
+// waitInFlight waits until no received message is still being handled, or
+// ctx ends. ActiveMessages drops only after a handled message is settled, so
+// a nil return means every Ack or Nack has been issued.
+func (s *subscriber) waitInFlight(ctx context.Context) error {
+	if s.metrics.ActiveMessages.Load() <= 0 {
+		return nil
+	}
+	ticker := time.NewTicker(drainPollInterval)
+	defer ticker.Stop()
+	for s.metrics.ActiveMessages.Load() > 0 {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+	return nil
 }
 
 // Stop ends the listener, shuts the subscription down and waits (bounded by

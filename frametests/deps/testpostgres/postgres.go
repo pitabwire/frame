@@ -88,19 +88,25 @@ func (d *postgreSQLDependancy) Setup(ctx context.Context, ntwk *testcontainers.D
 }
 
 func (d *postgreSQLDependancy) GetDS(ctx context.Context) data.DSN {
-	ds := d.DefaultImpl.GetDS(ctx)
-
-	return data.DSN(
-		fmt.Sprintf("postgres://%s:%s@%s/%s", d.Opts().UserName, d.Opts().Credential, ds.String(), d.dbname),
-	)
+	return d.dsn(d.DefaultImpl.GetDS(ctx))
 }
 
 func (d *postgreSQLDependancy) GetInternalDS(ctx context.Context) data.DSN {
-	ds := d.DefaultImpl.GetInternalDS(ctx)
+	return d.dsn(d.DefaultImpl.GetInternalDS(ctx))
+}
 
-	return data.DSN(
-		fmt.Sprintf("postgres://%s:%s@%s/%s", d.Opts().UserName, d.Opts().Credential, ds.String(), d.dbname),
-	)
+// dsn builds the connection URL for hostPort. The userinfo is escaped:
+// credentials may contain URL delimiters ('@', ':', '/'), as the default
+// password does, and an unescaped '@' makes libpq-style parsers (pgx)
+// split the host at the wrong place.
+func (d *postgreSQLDependancy) dsn(hostPort data.DSN) data.DSN {
+	u := url.URL{
+		Scheme: "postgres",
+		User:   url.UserPassword(d.Opts().UserName, d.Opts().Credential),
+		Host:   hostPort.String(),
+		Path:   "/" + d.dbname,
+	}
+	return data.DSN(u.String())
 }
 
 // GetRandomisedDS Prepare a postgres connection string for testing.

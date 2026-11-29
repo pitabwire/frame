@@ -85,23 +85,12 @@ func (s *subscriber) processDelivery(ctx context.Context, metadata map[string]st
 // submission still waiting on a full pool.
 func (s *subscriber) processReceivedMessage(ctx context.Context, stop <-chan struct{}, msg *pubsub.Message) error {
 	job := workerpool.NewJob[any](func(jobCtx context.Context, _ workerpool.JobResultPipe[any]) error {
-		var err error
-		start := time.Now()
-		// A closure, so the error is read when the job ends, not when the defer is set.
-		defer func() { s.metrics.closeMessage(start, err) }()
-
-		err = s.processDelivery(jobCtx, msg.Metadata, msg.Body)
-		if err != nil {
-			msg.Nack()
-			return err
-		}
-		msg.Ack()
-		return nil
+		return s.runPulledMessage(jobCtx, msg)
 	})
 
 	submitErr := s.submitWithBackPressure(ctx, stop, job)
 	if submitErr != nil {
-		msg.Nack()
+		nackIfSupported(msg)
 		if ctx.Err() != nil || errors.Is(submitErr, errListenerStopped) {
 			// Shutting down while the pool was full: hand the message back and let the
 			// listener exit through its own context check.
@@ -122,6 +111,30 @@ func (s *subscriber) processReceivedMessage(ctx context.Context, stop <-chan str
 
 // errListenerStopped reports a submission abandoned because Stop ended the listener.
 var errListenerStopped = errors.New("queue: listener stopped")
+
+// runPulledMessage handles one pulled message on the worker pool and settles it.
+func (s *subscriber) runPulledMessage(ctx context.Context, msg *pubsub.Message) error {
+	var err error
+	start := time.Now()
+	// A closure, so the error is read when the job ends, not when the defer is set.
+	defer func() { s.metrics.closeMessage(start, err) }()
+
+	err = s.processDelivery(ctx, msg.Metadata, msg.Body)
+	if err != nil {
+		nackIfSupported(msg)
+		return err
+	}
+	msg.Ack()
+	return nil
+}
+
+// nackIfSupported hands msg back for redelivery. Drivers that cannot Nack
+// (core NATS) panic on Nack; their messages are left unacked instead.
+func nackIfSupported(msg *pubsub.Message) {
+	if msg.Nackable() {
+		msg.Nack()
+	}
+}
 
 const (
 	submitBackoffInitial = 5 * time.Millisecond

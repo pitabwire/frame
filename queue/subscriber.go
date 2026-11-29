@@ -25,6 +25,7 @@ const (
 	subscriberReceiveErrorBackoffMaxDelay           = 30 * time.Second
 	subscriberReceiveErrorBackoffMaxConsecutiveErrs = 10
 	subscriberShutdownTimeout                       = time.Second
+	subscriberReopenTimeout                         = 30 * time.Second
 )
 
 type subscriber struct {
@@ -49,6 +50,9 @@ type subscriber struct {
 	listenGen    uint64
 	listenCancel context.CancelFunc
 	listenDone   chan struct{}
+	// stopGen counts stops, so an Init that opened its subscription outside
+	// the lock can tell that Stop overtook it.
+	stopGen uint64
 
 	// mu guards subscription lifecycle transitions (create/recreate/shutdown).
 	// Holding it serialises Stop() against listen()'s context-cancel path and
@@ -62,7 +66,14 @@ type subscriber struct {
 	tracer  telemetry.Tracer
 
 	workManager workerpool.Manager
+
+	// openSubscription opens pull subscriptions; tests override it. nil means
+	// pubsub.OpenSubscription.
+	openSubscription func(ctx context.Context, url string) (*pubsub.Subscription, error)
 }
+
+// errSubscriberStopped is returned by an Init that Stop overtook.
+var errSubscriberStopped = errors.New("queue: subscriber stopped during Init")
 
 func (s *subscriber) loadSubscription() *pubsub.Subscription {
 	s.mu.Lock()
@@ -145,57 +156,72 @@ func (s *subscriber) Mode() DeliveryMode {
 	return DeliveryMode(s.mode.Load())
 }
 
-func (s *subscriber) createSubscription(ctx context.Context) error {
-	s.mu.Lock()
-	if s.subscription != nil {
-		s.mu.Unlock()
-		return nil
-	}
-	s.mu.Unlock()
-
-	// Validate URL before attempting to open subscription
+// dialSubscription opens a pull subscription. It holds no lock: a broker
+// outage can make it slow, and Stop must never wait behind it.
+func (s *subscriber) dialSubscription(ctx context.Context) (*pubsub.Subscription, error) {
 	if strings.TrimSpace(s.url) == "" {
-		return errors.New("subscriber URL cannot be empty")
+		return nil, errors.New("subscriber URL cannot be empty")
 	}
 
-	if s.Mode() == DeliveryModePush {
-		return nil
+	open := s.openSubscription
+	if open == nil {
+		open = pubsub.OpenSubscription
 	}
-
-	subs, err := pubsub.OpenSubscription(ctx, s.url)
+	subs, err := open(ctx, s.url)
 	if err != nil {
 		// Drivers echo the full URL (credentials included) in their errors.
-		return fmt.Errorf("could not open topic subscription: %w", data.DSN(s.url).ScrubError(err))
+		return nil, fmt.Errorf("could not open topic subscription: %w", data.DSN(s.url).ScrubError(err))
 	}
+	return subs, nil
+}
 
+// adoptSubscription stores sub unless a subscription is already set, and
+// returns sub when it was not adopted so the caller can discard it.
+func (s *subscriber) adoptSubscription(sub *pubsub.Subscription) *pubsub.Subscription {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.subscription != nil {
-		// A concurrent caller won the race; discard ours to avoid leaking it.
-		_ = subs.Shutdown(ctx)
-		return nil
+		return sub
 	}
-	s.subscription = subs
+	s.subscription = sub
 	return nil
 }
 
+// discardSubscription shuts down a subscription nobody will use.
+func discardSubscription(ctx context.Context, sub *pubsub.Subscription) {
+	if sub == nil {
+		return
+	}
+	sctx, cancel := shutdownContext(ctx)
+	defer cancel()
+	_ = sub.Shutdown(sctx)
+}
+
+// initialisedLocked reports whether Init has nothing left to do.
+func (s *subscriber) initialisedLocked() bool {
+	return s.isInit.Load() && (s.Mode() == DeliveryModePush || s.loadSubscription() != nil)
+}
+
+// Init classifies the URL, opens the subscription and starts the listener.
+// The open runs outside lifecycleMu so a wedged broker cannot block Stop; an
+// Init that Stop overtook discards what it opened and returns
+// errSubscriberStopped.
 func (s *subscriber) Init(ctx context.Context) error {
 	s.lifecycleMu.Lock()
-	defer s.lifecycleMu.Unlock()
-
-	if s.isInit.Load() {
-		if s.Mode() == DeliveryModePush || s.loadSubscription() != nil {
-			return nil
-		}
+	if s.initialisedLocked() {
+		s.lifecycleMu.Unlock()
+		return nil
 	}
 
 	mode, query, classErr := ClassifySubscriberURL(s.url)
 	if classErr != nil {
+		s.lifecycleMu.Unlock()
 		return classErr
 	}
 	s.mode.Store(int64(mode))
 
 	if mode == DeliveryModePush {
+		defer s.lifecycleMu.Unlock()
 		// Host on push://ref is documentary; warn if it disagrees with registration ref.
 		if u, perr := parseURLQuiet(
 			s.url,
@@ -212,8 +238,45 @@ func (s *subscriber) Init(ctx context.Context) error {
 		return nil
 	}
 
-	if createErr := s.createSubscription(ctx); createErr != nil {
-		return createErr
+	stopGen := s.stopGen
+	needSub := s.loadSubscription() == nil
+	s.lifecycleMu.Unlock()
+
+	var opened *pubsub.Subscription
+	if needSub {
+		sub, err := s.dialSubscription(ctx)
+		if err != nil {
+			return err
+		}
+		opened = sub
+	}
+
+	unused, err := s.finishInit(ctx, stopGen, opened)
+	discardSubscription(ctx, unused)
+	return err
+}
+
+// finishInit completes an Init whose subscription was opened outside the lock.
+// It returns the subscription to discard, if any.
+func (s *subscriber) finishInit(
+	ctx context.Context,
+	stopGen uint64,
+	opened *pubsub.Subscription,
+) (*pubsub.Subscription, error) {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+
+	if s.stopGen != stopGen {
+		return opened, errSubscriberStopped
+	}
+	if s.initialisedLocked() {
+		// A concurrent Init finished first.
+		return opened, nil
+	}
+
+	var unused *pubsub.Subscription
+	if opened != nil {
+		unused = s.adoptSubscription(opened)
 	}
 
 	if len(s.handlers) > 0 {
@@ -221,7 +284,7 @@ func (s *subscriber) Init(ctx context.Context) error {
 	}
 
 	s.isInit.Store(true)
-	return nil
+	return unused, nil
 }
 
 // startListenerLocked replaces any running listener with a new one. The new
@@ -288,36 +351,61 @@ func parseURLQuiet(raw string) (*url.URL, error) {
 
 // recreateSubscription replaces a failing subscription on behalf of listener
 // generation gen. It does nothing once Stop or a re-Init has superseded gen.
-func (s *subscriber) recreateSubscription(ctx context.Context, gen uint64) {
+func (s *subscriber) recreateSubscription(ctx, lctx context.Context, gen uint64) {
 	log := util.Log(ctx).WithField("subscriber", s.reference)
 
-	if err := s.recreateSubscriptionFor(ctx, gen); err != nil {
+	if err := s.recreateSubscriptionFor(ctx, lctx, gen); err != nil {
 		log.WithError(err).Error("could not recreate subscription, stopping listener")
 		s.SendStopError(ctx, err)
 	}
 }
 
-func (s *subscriber) recreateSubscriptionFor(ctx context.Context, gen uint64) error {
+// recreateSubscriptionFor detaches the failing subscription under the lock,
+// then shuts it down and opens a replacement without holding it, so Stop and
+// Init never wait on broker I/O. The open is bounded by lctx (cancelled by
+// Stop or re-Init) and subscriberReopenTimeout. The replacement is adopted
+// only if gen is still current.
+func (s *subscriber) recreateSubscriptionFor(ctx, lctx context.Context, gen uint64) error {
 	s.lifecycleMu.Lock()
-	defer s.lifecycleMu.Unlock()
-
 	if gen != s.listenGen || !s.isInit.Load() {
+		s.lifecycleMu.Unlock()
 		return nil
 	}
+	s.mu.Lock()
+	old := s.subscription
+	s.subscription = nil
+	s.mu.Unlock()
+	s.lifecycleMu.Unlock()
 
 	util.Log(ctx).WithField("subscriber", s.reference).Warn("recreating subscription")
 
-	s.mu.Lock()
-	sub := s.subscription
-	s.subscription = nil
-	s.mu.Unlock()
-
-	if sub != nil {
-		if err := sub.Shutdown(ctx); err != nil && !isSubscriptionAlreadyShutdownErr(err) {
+	if old != nil {
+		sctx, cancel := shutdownContext(lctx)
+		err := old.Shutdown(sctx)
+		cancel()
+		if err != nil && !isSubscriptionAlreadyShutdownErr(err) && lctx.Err() == nil {
 			return err
 		}
 	}
-	return s.createSubscription(ctx)
+
+	octx, cancel := context.WithTimeout(lctx, subscriberReopenTimeout)
+	defer cancel()
+	sub, err := s.dialSubscription(octx)
+	if err != nil {
+		if lctx.Err() != nil {
+			return nil // stopped or superseded while reopening
+		}
+		return err
+	}
+
+	s.lifecycleMu.Lock()
+	if gen == s.listenGen && s.isInit.Load() {
+		sub = s.adoptSubscription(sub)
+	}
+	s.lifecycleMu.Unlock()
+
+	discardSubscription(ctx, sub)
+	return nil
 }
 
 // stopFromListener runs when listener generation gen exits because its parent
@@ -330,6 +418,7 @@ func (s *subscriber) stopFromListener(ctx context.Context, gen uint64) error {
 	if gen != s.listenGen {
 		return nil
 	}
+	s.stopGen++
 	// This goroutine is the listener, so do not wait for it to exit.
 	_ = s.cancelListenerLocked()
 
@@ -361,6 +450,7 @@ func (s *subscriber) Stop(ctx context.Context) error {
 	defer cancel()
 
 	s.lifecycleMu.Lock()
+	s.stopGen++
 	done := s.cancelListenerLocked()
 	err := s.shutdownSubscriptionLocked(sctx)
 	s.lifecycleMu.Unlock()
@@ -425,7 +515,7 @@ func (s *subscriber) listen(ctx, lctx context.Context, gen uint64) {
 			}
 			logger.WithError(err).Error("could not pull message")
 
-			s.recreateSubscription(ctx, gen)
+			s.recreateSubscription(ctx, lctx, gen)
 
 			delay := subscriberReceiveErrorBackoffDelay(consecutiveReceiveErrors)
 			waitForDelay(lctx, delay)
@@ -434,7 +524,7 @@ func (s *subscriber) listen(ctx, lctx context.Context, gen uint64) {
 
 		if lctx.Err() != nil {
 			// Received just as the listener was stopped: hand it back.
-			msg.Nack()
+			nackIfSupported(msg)
 			s.metrics.closeMessage(time.Now(), lctx.Err())
 			continue
 		}

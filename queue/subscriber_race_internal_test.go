@@ -2,6 +2,7 @@ package queue
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"runtime"
 	"strings"
@@ -78,7 +79,13 @@ func TestSubscriberConcurrentLifecycle(t *testing.T) {
 			}
 			return nil
 		}},
-		concurrentOp{name: "init", workers: 1, fn: func() error { return s.Init(ctx) }},
+		concurrentOp{name: "init", workers: 1, fn: func() error {
+			// Losing to a concurrent Stop is a clean outcome.
+			if err := s.Init(ctx); !errors.Is(err, errSubscriberStopped) {
+				return err
+			}
+			return nil
+		}},
 		concurrentOp{name: "stop", workers: 2, fn: func() error { return s.Stop(ctx) }},
 	)
 

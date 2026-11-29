@@ -315,13 +315,12 @@ func (a *Adapter) OpenConnection(
 		return nil, nil, nil, fmt.Errorf("unable to record database stats: %w", statErr)
 	}
 
-	var connector = stdlib.GetPoolConnector(pgxPool)
 	a.mu.RLock()
 	binder := a.binder
 	a.mu.RUnlock()
-	if binder != nil {
-		connector = &bindingConnector{inner: connector, binder: binder}
-	}
+	// Connections are wrapped even without a binder: the wrapper also types
+	// []byte parameters in the untyped exec modes (see typedNamedArgs).
+	connector := &bindingConnector{inner: stdlib.GetPoolConnector(pgxPool), binder: binder}
 	sqlDB := sql.OpenDB(connector)
 	configureSQLDB(sqlDB, opts)
 

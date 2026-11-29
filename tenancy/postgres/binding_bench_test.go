@@ -80,7 +80,7 @@ func startBenchEnv(ctx context.Context) (benchEnv, error) {
 	}
 	for _, q := range []string{
 		`CREATE ROLE app LOGIN PASSWORD 'app-pw' NOSUPERUSER NOBYPASSRLS`,
-		`CREATE TABLE bench_rows (id bigserial PRIMARY KEY, tenant_id text NOT NULL, partition_id text NOT NULL, name text)`,
+		`CREATE TABLE bench_rows (id bigserial PRIMARY KEY, tenant_id text NOT NULL, partition_id text NOT NULL, name text, doc jsonb)`,
 	} {
 		if err = admin.Exec(q).Error; err != nil {
 			return benchEnv{}, err

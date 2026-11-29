@@ -86,6 +86,7 @@ func (s *PoolerSuite) SetupSuite() {
 
 	adminDSN, err := pg.ConnectionString(ctx, "sslmode=disable")
 	s.Require().NoError(err)
+	s.admin = adminDSN
 	s.seed(ctx, adminDSN)
 	s.admin = adminDSN
 

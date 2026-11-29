@@ -104,11 +104,10 @@ const (
 	renamePolicy   = "ALTER POLICY " + tenancyPolicyStaging + " ON %s RENAME TO " + tenancyPolicyName
 )
 
-// tableStateSQL reads a table's RLS flags and Frame's policy on it, as
-// pg_get_expr renders the policy expressions. It reads the catalog only and
-// takes no table lock. The parameter is the quoted table name.
-const tableStateSQL = `
-SELECT c.oid::bigint AS rel_oid,
+// relationStateSelect reads a relation's RLS flags and Frame's policy on
+// it, as pg_get_expr renders the policy expressions, plus any other
+// permissive policies. It reads the catalog only and takes no table lock.
+const relationStateSelect = `
        c.relrowsecurity AS row_security,
        c.relforcerowsecurity AS force_row_security,
        p.oid IS NOT NULL AS has_policy,
@@ -123,8 +122,31 @@ SELECT c.oid::bigint AS rel_oid,
         WHERE o.polrelid = c.oid AND o.polpermissive
           AND o.polname NOT IN ('` + tenancyPolicyName + `', '` + tenancyPolicyStaging + `')) AS other_permissive
 FROM pg_class c
-LEFT JOIN pg_policy p ON p.polrelid = c.oid AND p.polname = '` + tenancyPolicyName + `'
+LEFT JOIN pg_policy p ON p.polrelid = c.oid AND p.polname = '` + tenancyPolicyName + `'`
+
+// tableStateSQL reads one relation's state. The parameter is its quoted
+// name.
+const tableStateSQL = "SELECT" + relationStateSelect + `
 WHERE c.oid = to_regclass(?)`
+
+// treeStateSQL reads, in one query, the state of a table and of every
+// relation that inherits from it at any depth: the partitions of a
+// partitioned table (what pg_partition_tree returns) and plain inheritance
+// children. A query on one of them directly is not filtered by the
+// parent's policy, so each needs its own. securable is false for relations
+// that cannot carry RLS, such as foreign-table partitions. Each name is
+// rendered as regclass text, quoted and qualified as needed. The table
+// comes first. Both parameters are its quoted name.
+const treeStateSQL = `
+WITH RECURSIVE tree(relid) AS (
+    SELECT to_regclass(?)::oid
+    UNION
+    SELECT i.inhrelid FROM pg_inherits i JOIN tree t ON i.inhparent = t.relid
+)
+SELECT c.oid::regclass::text AS name,
+       c.relkind IN ('r', 'p') AS securable,` + relationStateSelect + `
+JOIN tree t ON t.relid = c.oid
+ORDER BY c.oid = to_regclass(?)::oid DESC, c.oid`
 
 // The wanted policy expressions are rendered by creating the policy on a
 // transaction-scoped temporary copy of the table's columns (LIKE takes only
@@ -157,25 +179,6 @@ JOIN pg_language l ON l.oid = p.prolang
 WHERE p.proname = ?
   AND p.pronamespace = (SELECT oid FROM pg_namespace WHERE nspname = current_schema())
   AND pg_get_function_identity_arguments(p.oid) = ?`
-
-// inheritorsSQL lists every relation that inherits from the table, at any
-// depth: the partitions of a partitioned table (what pg_partition_tree
-// returns, minus the root) and plain inheritance children. A query on one
-// of them directly is not filtered by the parent's policy, so each needs
-// its own. Only relations that carry RLS (ordinary and partitioned tables)
-// are returned; others, such as foreign-table partitions, are reported
-// separately. Each name is rendered as regclass text, quoted and qualified
-// as needed. The parameter is the quoted table name.
-const inheritorsSQL = `
-WITH RECURSIVE tree(relid) AS (
-    SELECT to_regclass(?)::oid
-    UNION
-    SELECT i.inhrelid FROM pg_inherits i JOIN tree t ON i.inhparent = t.relid
-)
-SELECT c.oid::regclass::text AS name, c.relkind IN ('r', 'p') AS securable
-FROM tree t JOIN pg_class c ON c.oid = t.relid
-WHERE t.relid <> to_regclass(?)::oid
-ORDER BY c.oid`
 
 // installFunctionsLock is the transaction-level advisory lock key that
 // serializes helper-function replacement between concurrent installs:

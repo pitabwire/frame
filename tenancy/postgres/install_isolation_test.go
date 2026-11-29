@@ -2,6 +2,8 @@ package postgres_test
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"sync"
 	"testing"
 
@@ -44,6 +46,9 @@ func (s *ProviderTestSuite) TestInstallRefusesOtherPermissivePolicies() {
 		err := env.prov.Install(ctx, env.adminDB, rlsModels)
 		require.ErrorIs(t, err, tenpg.ErrPermissivePolicyConflict)
 		require.Contains(t, err.Error(), "open_all")
+		for _, remedy := range []string{"drop", "AS RESTRICTIVE", "WithAllowOtherPermissivePolicies"} {
+			require.Contains(t, err.Error(), remedy, "the error says how to fix it")
+		}
 
 		// Also refused on a table Frame has never installed on.
 		require.NoError(t, env.adminDB.Exec("DROP POLICY app_tenancy_isolation ON rls_entities").Error)
@@ -245,5 +250,80 @@ func (s *ProviderTestSuite) TestInstallWithoutTempPrivilegeStillEnforces() {
 			WHERE polrelid = 'rls_entities'::regclass AND polname = 'app_tenancy_isolation'`).Scan(&using).Error)
 		require.Contains(t, using, "app_tenancy_bound()", "the drifted policy was replaced")
 		assertTenantIsolation(ctx, t, env)
+	})
+}
+
+// The wanted policy is rendered once per enrolled table and reused for its
+// partitions: a probe per partition costs a temp table each.
+func (s *ProviderTestSuite) TestInstallRendersPolicyOncePerTable() {
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		ctx := t.Context()
+		dsn := dep.ByIsDatabase(ctx).GetDS(ctx).String()
+
+		env := s.providerSetup(ctx, t, dsn)
+		defer env.cleanup()
+		require.NoError(t, env.adminDB.Exec("DROP TABLE IF EXISTS rls_many CASCADE").Error)
+		stmts := []string{`CREATE TABLE rls_many (id varchar(50), tenant_id varchar(50) NOT NULL,
+			partition_id varchar(50), name text) PARTITION BY LIST (tenant_id)`}
+		const partitions = 30
+		for i := range partitions {
+			stmts = append(
+				stmts,
+				fmt.Sprintf("CREATE TABLE rls_many_%d PARTITION OF rls_many FOR VALUES IN ('T%d')", i, i),
+			)
+		}
+		execAtomically(t, env.adminDB, strings.Join(stmts, ";"))
+		defer func() { require.NoError(t, env.adminDB.Exec("DROP TABLE rls_many CASCADE").Error) }()
+		models := []tenancy.ModelInfo{{Table: "rls_many", TenantColumn: "tenant_id", PartitionColumn: "partition_id"}}
+
+		require.NoError(t, env.prov.Install(ctx, env.adminDB, models))
+		renders := tenpg.CountPolicyRenders(t)
+		require.NoError(t, env.prov.Install(ctx, env.adminDB, models))
+		require.Equal(t, int64(1), renders.Load(), "one render for the table and its %d partitions", partitions)
+
+		// Drift on one partition is still detected and repaired.
+		require.NoError(t, env.adminDB.Exec("ALTER POLICY app_tenancy_isolation ON rls_many_7 USING (true)").Error)
+		require.NoError(t, env.prov.Install(ctx, env.adminDB, models))
+		var using string
+		require.NoError(t, env.adminDB.Raw(`SELECT pg_get_expr(polqual, polrelid) FROM pg_policy
+			WHERE polrelid = 'rls_many_7'::regclass AND polname = 'app_tenancy_isolation'`).Scan(&using).Error)
+		require.Contains(t, using, "app_tenancy_bound()")
+	})
+}
+
+// A partition that cannot carry row-level security (a foreign table) is not
+// isolated when queried directly, so Install refuses it unless opted out.
+func (s *ProviderTestSuite) TestInstallRefusesUnsecurablePartition() {
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		ctx := t.Context()
+		dsn := dep.ByIsDatabase(ctx).GetDS(ctx).String()
+
+		env := s.providerSetup(ctx, t, dsn)
+		defer env.cleanup()
+		require.NoError(t, env.adminDB.Exec("CREATE EXTENSION IF NOT EXISTS postgres_fdw").Error)
+		require.NoError(t, env.adminDB.Exec("DROP TABLE IF EXISTS rls_fdw CASCADE").Error)
+		require.NoError(t, env.adminDB.Exec("DROP SERVER IF EXISTS rls_fdw_remote CASCADE").Error)
+		execAtomically(t, env.adminDB, `CREATE SERVER rls_fdw_remote FOREIGN DATA WRAPPER postgres_fdw;
+			CREATE TABLE rls_fdw (id varchar(50), tenant_id varchar(50) NOT NULL,
+				partition_id varchar(50)) PARTITION BY LIST (tenant_id);
+			CREATE TABLE rls_fdw_local PARTITION OF rls_fdw FOR VALUES IN ('T1');
+			CREATE FOREIGN TABLE rls_fdw_remote PARTITION OF rls_fdw FOR VALUES IN ('T2') SERVER rls_fdw_remote`)
+		defer func() {
+			require.NoError(t, env.adminDB.Exec("DROP TABLE rls_fdw CASCADE").Error)
+			require.NoError(t, env.adminDB.Exec("DROP SERVER rls_fdw_remote CASCADE").Error)
+		}()
+		models := []tenancy.ModelInfo{{Table: "rls_fdw", TenantColumn: "tenant_id", PartitionColumn: "partition_id"}}
+
+		err := env.prov.Install(ctx, env.adminDB, models)
+		require.ErrorIs(t, err, tenpg.ErrUnsecurablePartition)
+		require.Contains(t, err.Error(), "rls_fdw_remote")
+		require.Contains(t, err.Error(), "WithAllowUnsecurablePartitions")
+
+		optOut := tenpg.New(tenpg.WithAllowUnsecurablePartitions(true))
+		require.NoError(t, optOut.Install(ctx, env.adminDB, models))
+		var enforced bool
+		require.NoError(t, env.adminDB.Raw(`SELECT relrowsecurity AND relforcerowsecurity FROM pg_class
+			WHERE oid = 'rls_fdw_local'::regclass`).Scan(&enforced).Error)
+		require.True(t, enforced, "securable partitions are still covered")
 	})
 }

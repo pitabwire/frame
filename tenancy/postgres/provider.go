@@ -25,11 +25,12 @@ import (
 // transaction starts with set_config(..., true), so it works unchanged behind
 // PgBouncer in transaction mode. See docs/datastore.md.
 type Provider struct {
-	adapter              dialect.DialectAdapter
-	mode                 tenancy.SecurityMode
-	allowGlobalServices  map[string]struct{}
-	enrollmentStrict     bool
-	allowOtherPermissive bool
+	adapter                    dialect.DialectAdapter
+	mode                       tenancy.SecurityMode
+	allowGlobalServices        map[string]struct{}
+	enrollmentStrict           bool
+	allowOtherPermissive       bool
+	allowUnsecurablePartitions bool
 }
 
 // New returns a Postgres tenancy provider with optional configuration.

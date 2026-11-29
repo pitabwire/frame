@@ -195,3 +195,55 @@ func (s *ProviderTestSuite) TestConcurrentInstallsOnPartitionsConverge() {
 		require.NoError(t, env.adminDB.Exec("DROP TABLE rls_parts CASCADE").Error)
 	})
 }
+
+// Without TEMP the wanted policy cannot be rendered. Install, run inside a
+// caller's transaction as a table owner lacking TEMP, recovers from the
+// failed probe in its savepoint, replaces the policy and stays enforced.
+func (s *ProviderTestSuite) TestInstallWithoutTempPrivilegeStillEnforces() {
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		ctx := t.Context()
+		dsn := dep.ByIsDatabase(ctx).GetDS(ctx).String()
+
+		env := s.providerSetup(ctx, t, dsn)
+		defer env.cleanup()
+		installRLS(ctx, t, env)
+
+		const owner = "rls_notemp_owner"
+		var dbName string
+		require.NoError(t, env.adminDB.Raw("SELECT current_database()").Scan(&dbName).Error)
+		require.NoError(t, env.adminDB.Exec(`DO $$ BEGIN
+			IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '`+owner+`') THEN
+				CREATE ROLE `+owner+` NOLOGIN;
+			END IF;
+		END $$`).Error)
+		require.NoError(t, env.adminDB.Exec("ALTER TABLE rls_entities OWNER TO "+owner).Error)
+		require.NoError(t, env.adminDB.Exec(`REVOKE TEMP ON DATABASE "`+dbName+`" FROM PUBLIC`).Error)
+		defer func() {
+			require.NoError(t, env.adminDB.Exec(`GRANT TEMP ON DATABASE "`+dbName+`" TO PUBLIC`).Error)
+			require.NoError(t, env.adminDB.Exec("ALTER TABLE rls_entities OWNER TO CURRENT_USER").Error)
+		}()
+		// Drift the policy so the replacement path runs too.
+		require.NoError(t, env.adminDB.Exec("ALTER POLICY app_tenancy_isolation ON rls_entities "+
+			"USING (tenant_id = current_setting('app.tenant_id', true))").Error)
+
+		for range 2 {
+			require.NoError(t, env.adminDB.Transaction(func(tx *gorm.DB) error {
+				if err := tx.Exec("SET LOCAL ROLE " + owner).Error; err != nil {
+					return err
+				}
+				var canTemp bool
+				if err := tx.Raw("SELECT has_database_privilege(current_database(), 'TEMP')").
+					Scan(&canTemp).Error; err != nil {
+					return err
+				}
+				require.False(t, canTemp)
+				return env.prov.Install(ctx, tx, rlsModels)
+			}))
+		}
+		var using string
+		require.NoError(t, env.adminDB.Raw(`SELECT pg_get_expr(polqual, polrelid) FROM pg_policy
+			WHERE polrelid = 'rls_entities'::regclass AND polname = 'app_tenancy_isolation'`).Scan(&using).Error)
+		require.Contains(t, using, "app_tenancy_bound()", "the drifted policy was replaced")
+		assertTenantIsolation(ctx, t, env)
+	})
+}

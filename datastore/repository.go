@@ -87,6 +87,9 @@ type baseRepository[T data.BaseModelI] struct {
 
 // NewBaseRepository creates a new base repository instance.
 // modelFactory should return a pointer to a new model instance (e.g., func() *models.Room { return &models.Room{} }).
+// gormIdentifierMaxLength is the identifier limit gorm.Open sets on its default naming.
+const gormIdentifierMaxLength = 64
+
 func NewBaseRepository[T data.BaseModelI](
 	ctx context.Context,
 	dbPool pool.Pool,
@@ -112,27 +115,34 @@ func NewBaseRepository[T data.BaseModelI](
 	}
 
 	// The table name and column whitelist come from the model. A pool whose connection
-	// failed at startup has no database; parse with gorm's default naming then, so
-	// building a repository never dereferences a missing connection and the startup
-	// error is what the service reports.
-	var modelSchema *schema.Schema
+	// failed at startup has no database; parse with gorm's default naming then (what
+	// gorm.Open uses), so building a repository never dereferences a missing connection
+	// and the startup error is what the service reports.
+	model := modelFactory()
+	var (
+		modelSchema *schema.Schema
+		parseErr    error
+	)
 	if db := dbPool.DB(ctx, true); db != nil {
 		if db.CreateBatchSize > 0 {
 			repo.batchSize = db.CreateBatchSize
 		}
 		stmt := &gorm.Statement{DB: db}
-		if err := stmt.Parse(modelFactory()); err == nil {
-			modelSchema = stmt.Schema
-		}
-	} else if parsed, err := schema.Parse(modelFactory(), &sync.Map{}, schema.NamingStrategy{}); err == nil {
-		modelSchema = parsed
+		parseErr = stmt.Parse(model)
+		modelSchema = stmt.Schema
+	} else {
+		modelSchema, parseErr = schema.Parse(model, &sync.Map{},
+			schema.NamingStrategy{IdentifierMaxLength: gormIdentifierMaxLength})
+	}
+	if parseErr != nil || modelSchema == nil {
+		// An unparsable model is a programming error: without a table name and columns
+		// every query would be wrong, so fail at construction.
+		panic(fmt.Errorf("datastore: cannot parse model %T: %w", model, parseErr))
 	}
 
-	if modelSchema != nil {
-		repo.tableName = modelSchema.Table
-		for _, field := range modelSchema.Fields {
-			repo.ExtendFieldsAllowed(field.DBName)
-		}
+	repo.tableName = modelSchema.Table
+	for _, field := range modelSchema.Fields {
+		repo.ExtendFieldsAllowed(field.DBName)
 	}
 	// This column will be added via migration for search so we will always allow it
 	repo.ExtendFieldsAllowed("searchable")

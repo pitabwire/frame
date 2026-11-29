@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
+	"gorm.io/gorm/schema"
 
 	"github.com/pitabwire/frame/v3/data"
 	"github.com/pitabwire/frame/v3/datastore/pool"
@@ -85,6 +87,9 @@ type baseRepository[T data.BaseModelI] struct {
 
 // NewBaseRepository creates a new base repository instance.
 // modelFactory should return a pointer to a new model instance (e.g., func() *models.Room { return &models.Room{} }).
+// gormIdentifierMaxLength is the identifier limit gorm.Open sets on its default naming.
+const gormIdentifierMaxLength = 64
+
 func NewBaseRepository[T data.BaseModelI](
 	ctx context.Context,
 	dbPool pool.Pool,
@@ -109,20 +114,34 @@ func NewBaseRepository[T data.BaseModelI](
 		bulkCreateConflictColumns: cfg.bulkCreateConflictColumns,
 	}
 
-	db := dbPool.DB(ctx, true)
-
-	if db.CreateBatchSize > 0 {
-		repo.batchSize = db.CreateBatchSize
+	// The table name and column whitelist come from the model. A pool whose connection
+	// failed at startup has no database; parse with gorm's default naming then (what
+	// gorm.Open uses), so building a repository never dereferences a missing connection
+	// and the startup error is what the service reports.
+	model := modelFactory()
+	var (
+		modelSchema *schema.Schema
+		parseErr    error
+	)
+	if db := dbPool.DB(ctx, true); db != nil {
+		if db.CreateBatchSize > 0 {
+			repo.batchSize = db.CreateBatchSize
+		}
+		stmt := &gorm.Statement{DB: db}
+		parseErr = stmt.Parse(model)
+		modelSchema = stmt.Schema
+	} else {
+		modelSchema, parseErr = schema.Parse(model, &sync.Map{},
+			schema.NamingStrategy{IdentifierMaxLength: gormIdentifierMaxLength})
+	}
+	if parseErr != nil || modelSchema == nil {
+		// An unparsable model is a programming error: without a table name and columns
+		// every query would be wrong, so fail at construction.
+		panic(fmt.Errorf("datastore: cannot parse model %T: %w", model, parseErr))
 	}
 
-	// Initialize table name and allowed columns from model
-	model := modelFactory()
-	stmt := &gorm.Statement{DB: db}
-	_ = stmt.Parse(model)
-	repo.tableName = stmt.Schema.Table
-
-	// Build allowed columns whitelist from schema
-	for _, field := range stmt.Schema.Fields {
+	repo.tableName = modelSchema.Table
+	for _, field := range modelSchema.Fields {
 		repo.ExtendFieldsAllowed(field.DBName)
 	}
 	// This column will be added via migration for search so we will always allow it

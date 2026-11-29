@@ -57,6 +57,30 @@ Use config or pool options:
 - Max idle connections
 - Max connection lifetime
 - Prepared statements
+- Query protocol (`PREFER_SIMPLE_PROTOCOL`)
+
+### Query protocol
+
+`PREFER_SIMPLE_PROTOCOL` (default `true`) selects the pgx exec mode of the
+pools `frame.WithDatastore` builds from the service configuration
+(`config.ConfigurationDatabase.PreferSimpleProtocol`):
+
+| `PREFER_SIMPLE_PROTOCOL` | Application pool | Migration pool |
+|---|---|---|
+| `true` (default) | `simple_protocol` | `simple_protocol` |
+| `false` | `cache_statement` (pgx statement cache, Frame v2's typed prepared mode) | `exec` |
+
+An explicit `pool.WithPreferSimpleProtocol(...)` passed to `WithDatastore`
+overrides the configuration, and a `default_query_exec_mode` in the DSN
+overrides both. Up to v3.0.4 the setting was read but never applied, so
+every config-built pool used the simple protocol.
+
+`cache_statement` uses protocol-level prepared statements. Behind PgBouncer
+transaction mode they need PgBouncer 1.21+ with `max_prepared_statements >
+0` (see [Connection poolers](#connection-poolers-pgbouncer)); otherwise keep
+the default. A `config.ConfigurationDefault` built as a struct literal
+rather than with `config.FromEnv` has `DatabasePreferSimpleProtocol` false
+and therefore selects `cache_statement`.
 
 ## Tenancy
 
@@ -211,6 +235,31 @@ unnamed Bind can reach different server connections behind a
 transaction-mode pooler. Other statements are unaffected. This applies with
 and without a tenancy provider (`TestBytesJSONParameters`,
 `TestBytesJSONRoundTripsInEveryExecMode`).
+
+**Composite parameters are typed.** pgx has no encoding without a
+parameter type for structs, maps, slices it has no array type for (named
+slice types, `[]any`, slices of structs or maps, nested slices), Go arrays,
+and pointers to any of these. Untyped, it fails with `unable to encode ...
+into text format for unknown type (OID 0)`. In the `exec` and
+`simple_protocol` modes a statement with such an argument (directly, or
+returned by a `driver.Valuer`) takes the same typed path as `[]byte`:
+described once per connection and encoded by parameter OID. pgx's JSON
+codec then marshals it (`encoding/json`) for `json`/`jsonb`, and its array
+codecs encode slices for array columns, as in the typed modes and Frame v2.
+A nil pointer, map or slice is `NULL` and stays untyped. Statements whose arguments pgx can encode
+untyped (strings, numbers, booleans, `time.Time`, pointers to them, named
+basic types, `[]string`, `[]int64` and the other basic slices pgx maps to
+an array type, and pgx's own types) stay untyped and cost nothing extra:
+primitives are recognised by a type switch, other types by a
+per-connection cache of pgx's encode-plan lookup
+(`TestCompositeParameters`, `TestCompositeValuesRoundTripInEveryExecMode`).
+Note that gorm itself expands slice arguments (`Where("x IN ?", s)`,
+`Updates(map{"tags": []string{...}})`) into row constructors before they
+reach the driver; pass slices through `database/sql`, or wrap them in a
+`driver.Valuer`, to bind one as a single array or JSON parameter. A basic
+slice such as `[]string` is encoded untyped as an array literal, so binding
+one to a `json`/`jsonb` parameter in these modes still needs a `[]any`, a
+struct or a `driver.Valuer`.
 
 Behaviour changes to note:
 - A `[]byte` bound to a `text` (or otherwise untyped, e.g. `SELECT $1`)

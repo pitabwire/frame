@@ -103,6 +103,9 @@ func datastoreOptsFromConfig(s *Service, opts []pool.Option) ([]pool.Option, boo
 			opts = append(opts, pool.WithMaxLifetime(cfg.GetMaxConnectionLifeTimeInSeconds()))
 		}
 		doMigrate = cfg.DoDatabaseMigrate()
+		// Prepended so an explicit pool.WithPreferSimpleProtocol passed to
+		// WithDatastore still wins over the configuration.
+		opts = append([]pool.Option{pool.WithPreferSimpleProtocol(cfg.PreferSimpleProtocol())}, opts...)
 	}
 
 	opts = append(opts, pool.WithConnections(connectionSlice))

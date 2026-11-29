@@ -185,40 +185,43 @@ func advisoryLockHolders(t *testing.T, dsn string, key int64) int {
 	return n
 }
 
-// When the unlock statement itself fails, release must still end the lock by
-// closing the physical session instead of handing it back to the pool.
-func (s *AdapterTestSuite) TestAdvisoryLockFailedUnlockDiscardsSession() {
+// If the session holding the lock dies, release must not hand the broken
+// connection back for reuse: the pool replaces it, and the lock is gone with
+// the session.
+func (s *AdapterTestSuite) TestAdvisoryLockReleaseAfterSessionLoss() {
 	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
 		dsn := dep.ByIsDatabase(t.Context()).GetDS(t.Context()).String()
 		const lockID int64 = 999_888_779
 
-		var reject atomic.Bool
 		a := postgres.New()
-		require.NoError(t, a.RegisterTransactionBinder(func(context.Context) (dialect.TransactionBinding, error) {
-			if reject.Load() {
-				return dialect.TransactionBinding{}, errors.New("binding rejected")
-			}
-			return dialect.TransactionBinding{}, nil
-		}))
+		require.NoError(t, tenpg.New(tenpg.WithSecurityMode(tenancy.ModeHybrid)).WireAdapter(a))
 		dialector, sqlDB, closeFn, err := a.OpenConnection(t.Context(), dsn, dialect.ConnectionOptions{MaxOpen: 1})
 		require.NoError(t, err)
 		defer func() { _ = closeFn() }()
 		db, err := gorm.Open(dialector, &gorm.Config{})
 		require.NoError(t, err)
 
-		release, err := a.AdvisoryLock(t.Context(), db, lockID)
+		lockCtx := tenancy.WithFrameworkMigration(t.Context())
+		release, err := a.AdvisoryLock(lockCtx, db, lockID)
 		require.NoError(t, err)
 		require.Equal(t, 1, advisoryLockHolders(t, dsn, lockID))
 
-		reject.Store(true)
-		release()
-		reject.Store(false)
+		admin, err := pgx.Connect(t.Context(), dsn)
+		require.NoError(t, err)
+		defer admin.Close(context.Background())
+		var terminated bool
+		require.NoError(t, admin.QueryRow(t.Context(), `SELECT pg_terminate_backend(pid) FROM pg_locks
+			WHERE locktype = 'advisory' AND granted AND objsubid = 1
+			  AND classid = ($1::bigint >> 32)::oid AND objid = ($1::bigint & 4294967295)::oid`, lockID).
+			Scan(&terminated))
+		require.True(t, terminated)
 
-		// The backend releases the lock as it exits, after the socket closes.
+		release()
+
 		require.Eventually(t, func() bool { return advisoryLockHolders(t, dsn, lockID) == 0 },
-			2*time.Second, 20*time.Millisecond, "a failed unlock must close the session holding the lock")
+			2*time.Second, 20*time.Millisecond)
 		var one int
-		require.NoError(t, sqlDB.QueryRowContext(t.Context(), "SELECT 1").Scan(&one),
-			"the pool must replace the discarded connection")
+		require.NoError(t, sqlDB.QueryRowContext(lockCtx, "SELECT 1").Scan(&one),
+			"the pool must replace the lost connection")
 	})
 }

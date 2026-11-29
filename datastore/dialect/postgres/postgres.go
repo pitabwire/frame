@@ -346,24 +346,29 @@ func (a *Adapter) OpenConnection(
 	return dialector, sqlDB, closeFn, nil
 }
 
-// AdvisoryLock implements dialect.DialectAdapter using Postgres
-// pg_try_advisory_lock semantics. Pins a single *sql.Conn for the
-// duration of the lock so that pg_try_advisory_lock (session-level)
-// and pg_advisory_unlock run against the same Postgres session.
-// Retries every migrationLockRetryInterval until ctx is cancelled or
-// the lock is acquired.
+// AdvisoryLock implements dialect.DialectAdapter with a transaction-scoped
+// Postgres advisory lock held for as long as the caller holds the lock.
 //
-// Every statement, including the unlock, runs through the tenancy
-// TransactionBinder. The release func therefore unlocks on a ctx derived
-// from the acquire ctx: it keeps the caller's values (the framework
-// migration elevation or SystemPrincipal that hybrid / fail-closed modes
-// require) but not its cancellation, because release is cleanup that must
-// run after the guarded work has finished or been cancelled.
+// It opens a transaction on a pinned *sql.Conn and takes
+// pg_try_advisory_xact_lock in it, retrying every migrationLockRetryInterval
+// with a fresh transaction until the lock is granted or ctx ends. The
+// transaction stays open until release ends it. An open transaction pins one
+// server session even behind a transaction-mode pooler (PgBouncer, Supavisor),
+// so lock and release always run on the same session, and Postgres drops the
+// lock whenever that transaction ends: on release, on client disconnect or on
+// backend exit. A session-level lock cannot offer that behind a transaction
+// pooler: unlock may run on another server session and leave the lock held,
+// and another client routed to the holding session would re-enter it.
 //
-// The lock is session-level and returning the pinned conn to the pool does
-// not end the Postgres session. If the unlock fails, release closes the
-// physical connection so the lock cannot outlive the caller on a pooled
-// session.
+// The migration itself runs on other pool connections, so the holding
+// transaction is idle while it runs: idle_in_transaction_session_timeout
+// (Postgres) and idle_transaction_timeout (PgBouncer) must be 0 or longer
+// than the slowest migration, or the lock is lost while it runs.
+//
+// The lock transaction is bound by the tenancy TransactionBinder with ctx's
+// values (the framework migration elevation), and lives on a context that
+// keeps those values but not ctx's cancellation: its lifetime belongs to the
+// release func, which runs as cleanup after the guarded work.
 func (a *Adapter) AdvisoryLock(ctx context.Context, db *gorm.DB, id int64) (func(), error) {
 	if db == nil {
 		return nil, errors.New("dialect/postgres: nil db")
@@ -383,14 +388,13 @@ func (a *Adapter) AdvisoryLock(ctx context.Context, db *gorm.DB, id int64) (func
 	defer ticker.Stop()
 
 	for {
-		var acquired bool
-		row := conn.QueryRowContext(ctx, "SELECT pg_try_advisory_lock($1)", id)
-		if scanErr := row.Scan(&acquired); scanErr != nil {
+		tx, acquired, lockErr := tryAdvisoryXactLock(ctx, conn, id)
+		if lockErr != nil {
 			_ = conn.Close()
-			return nil, fmt.Errorf("dialect/postgres: advisory lock %d: %w", id, scanErr)
+			return nil, fmt.Errorf("dialect/postgres: advisory lock %d: %w", id, lockErr)
 		}
 		if acquired {
-			return func() { releaseAdvisoryLock(ctx, conn, id) }, nil
+			return func() { releaseAdvisoryLock(ctx, conn, tx, id) }, nil
 		}
 		select {
 		case <-ctx.Done():
@@ -401,30 +405,58 @@ func (a *Adapter) AdvisoryLock(ctx context.Context, db *gorm.DB, id int64) (func
 	}
 }
 
-// releaseAdvisoryLock unlocks id on the pinned conn and returns the conn to
-// the pool, or destroys the physical connection when the unlock cannot be
-// confirmed.
-func releaseAdvisoryLock(lockCtx context.Context, conn *sql.Conn, id int64) {
-	// Values only: tenancy elevation must survive, cancellation must not.
-	unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(lockCtx), advisoryUnlockTimeout)
-	defer cancel()
+// tryAdvisoryXactLock begins a transaction on conn and tries to take the
+// lock in it. On success the open transaction holds the lock; otherwise the
+// transaction has been rolled back.
+func tryAdvisoryXactLock(ctx context.Context, conn *sql.Conn, id int64) (*sql.Tx, bool, error) {
+	// Not bound to ctx's cancellation: database/sql would roll the
+	// transaction back, dropping the lock while the guarded work still runs.
+	// READ COMMITTED explicitly, so a server default of REPEATABLE READ or
+	// SERIALIZABLE does not hold one snapshot for the whole transaction.
+	tx, err := conn.BeginTx(context.WithoutCancel(ctx), &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return nil, false, err
+	}
+	var acquired bool
+	if err = tx.QueryRowContext(ctx, "SELECT pg_try_advisory_xact_lock($1)", id).Scan(&acquired); err != nil {
+		_ = tx.Rollback()
+		return nil, false, err
+	}
+	if !acquired {
+		if err = tx.Rollback(); err != nil {
+			return nil, false, err
+		}
+		return nil, false, nil
+	}
+	// The extended protocol leaves the query's portal open until the next
+	// statement, and an open portal keeps its snapshot, so the idle holder
+	// would pin backend_xmin for the whole migration: CREATE INDEX
+	// CONCURRENTLY anywhere in the database would wait for it, and VACUUM
+	// could not advance. Closing the portals drops the snapshot; the lock
+	// stays with the transaction.
+	if _, err = tx.ExecContext(ctx, "CLOSE ALL"); err != nil {
+		_ = tx.Rollback()
+		return nil, false, err
+	}
+	return tx, true, nil
+}
 
-	var released bool
-	err := conn.QueryRowContext(unlockCtx, "SELECT pg_advisory_unlock($1)", id).Scan(&released)
-	if err == nil && released {
+// releaseAdvisoryLock ends the lock transaction, which releases the lock, and
+// returns the pinned conn to the pool. If the transaction cannot be ended
+// cleanly it destroys the physical connection, so the server ends the
+// transaction (and the lock) instead of the pool reusing it.
+func releaseAdvisoryLock(lockCtx context.Context, conn *sql.Conn, tx *sql.Tx, id int64) {
+	err := tx.Rollback()
+	if err == nil || errors.Is(err, sql.ErrTxDone) {
 		_ = conn.Close()
 		return
 	}
 
-	log := util.Log(unlockCtx).WithField("advisory_lock_id", id)
-	if err != nil {
-		log.WithError(err).Error("dialect/postgres: advisory unlock failed; closing session to drop the lock")
-		discardSession(unlockCtx, conn)
-		return
-	}
-	// The session did not hold the lock, so there is nothing to leak.
-	log.Warn("dialect/postgres: advisory unlock reported the lock was not held")
-	_ = conn.Close()
+	logCtx, cancel := context.WithTimeout(context.WithoutCancel(lockCtx), advisoryUnlockTimeout)
+	defer cancel()
+	util.Log(logCtx).WithField("advisory_lock_id", id).WithError(err).
+		Error("dialect/postgres: ending advisory lock transaction failed; closing session to drop the lock")
+	discardSession(logCtx, conn)
 }
 
 // discardSession closes the physical Postgres connection behind conn so

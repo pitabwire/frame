@@ -302,9 +302,12 @@ Because no state is kept per connection, all pooling modes are correct:
 
 **Prepared statements behind transaction pooling:** PgBouncer 1.21+ with
 `max_prepared_statements > 0` handles protocol-level prepared statements.
-Frame's `PreparedStatements` option (pgx statement cache) and gorm
-`PrepareStmt` then work unchanged. Without that setting, use
-`PreparedStatements=false` (pgx `exec` mode) or the simple protocol.
+Frame's `PreparedStatements` option (pgx per-connection statement cache)
+then works unchanged. Without that setting, use `PreparedStatements=false`
+(pgx `exec` mode) or the simple protocol. Frame never enables gorm's
+`PrepareStmt`: its pool-wide statement cache deadlocks a saturated pool
+when transactions wait on a statement whose preparation is itself waiting
+for a connection.
 
 **Cost:** the binding adds no round trips. It is pipelined with the
 statement it scopes. It adds one small statement per statement. `make bench-tenancy` counts round trips with a

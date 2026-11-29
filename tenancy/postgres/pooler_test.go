@@ -55,6 +55,7 @@ func (poolerRow) TableName() string { return "pooler_rows" }
 type PoolerSuite struct {
 	suite.Suite
 
+	admin       string // admin role (table owner), direct
 	direct      string // app role, direct
 	txnPooler   string // app role via PgBouncer pool_mode=transaction
 	sessPooler  string // app role via PgBouncer pool_mode=session
@@ -86,6 +87,7 @@ func (s *PoolerSuite) SetupSuite() {
 	adminDSN, err := pg.ConnectionString(ctx, "sslmode=disable")
 	s.Require().NoError(err)
 	s.seed(ctx, adminDSN)
+	s.admin = adminDSN
 
 	u, err := url.Parse(adminDSN)
 	s.Require().NoError(err)

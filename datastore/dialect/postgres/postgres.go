@@ -411,7 +411,9 @@ func (a *Adapter) AdvisoryLock(ctx context.Context, db *gorm.DB, id int64) (func
 func tryAdvisoryXactLock(ctx context.Context, conn *sql.Conn, id int64) (*sql.Tx, bool, error) {
 	// Not bound to ctx's cancellation: database/sql would roll the
 	// transaction back, dropping the lock while the guarded work still runs.
-	tx, err := conn.BeginTx(context.WithoutCancel(ctx), nil)
+	// READ COMMITTED explicitly, so a server default of REPEATABLE READ or
+	// SERIALIZABLE does not hold one snapshot for the whole transaction.
+	tx, err := conn.BeginTx(context.WithoutCancel(ctx), &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return nil, false, err
 	}
@@ -425,6 +427,16 @@ func tryAdvisoryXactLock(ctx context.Context, conn *sql.Conn, id int64) (*sql.Tx
 			return nil, false, err
 		}
 		return nil, false, nil
+	}
+	// The extended protocol leaves the query's portal open until the next
+	// statement, and an open portal keeps its snapshot, so the idle holder
+	// would pin backend_xmin for the whole migration: CREATE INDEX
+	// CONCURRENTLY anywhere in the database would wait for it, and VACUUM
+	// could not advance. Closing the portals drops the snapshot; the lock
+	// stays with the transaction.
+	if _, err = tx.ExecContext(ctx, "CLOSE ALL"); err != nil {
+		_ = tx.Rollback()
+		return nil, false, err
 	}
 	return tx, true, nil
 }

@@ -1,13 +1,16 @@
 package postgres
 
 import (
+	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
 	"errors"
+	"math/rand/v2"
 	"reflect"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/stretchr/testify/require"
 )
@@ -46,7 +49,9 @@ type mapValuer struct{}
 func (mapValuer) Value() (driver.Value, error) { return map[string]any{"k": 1}, nil }
 
 func TestResolveUntypedParams(t *testing.T) {
-	now := time.Now()
+	eat := time.FixedZone("EAT", 3*60*60)
+	now := time.Date(2026, 11, 29, 1, 30, 0, 123456789, eat)
+	nowText := "2026-11-29 01:30:00.123456+03:00:00"
 	str := "s"
 	var nilPtr *ptrValuer
 	cases := []struct {
@@ -55,8 +60,11 @@ func TestResolveUntypedParams(t *testing.T) {
 		typed bool
 		want  []any
 	}{
-		{"basic types", []any{nil, "s", int64(1), 1.5, true, now}, false,
-			[]any{nil, "s", int64(1), 1.5, true, now}},
+		{"basic types; time.Time as wall clock and offset", []any{nil, "s", int64(1), 1.5, true, now}, false,
+			[]any{nil, "s", int64(1), 1.5, true, nowText}},
+		{"*time.Time and time valuers", []any{&now, sql.NullTime{Time: now, Valid: true}, (*time.Time)(nil)}, false,
+			[]any{nowText, nowText, (*time.Time)(nil)}},
+		{"time beside a composite", []any{now, composite{}}, true, []any{nowText, composite{}}},
 		{"[]byte", []any{"s", []byte("x")}, true, []any{"s", []byte("x")}},
 		{"named []byte", []any{namedBytes("x")}, true, []any{namedBytes("x")}},
 		{"json.RawMessage", []any{json.RawMessage(`{}`)}, true, []any{json.RawMessage(`{}`)}},
@@ -102,6 +110,42 @@ func TestResolveUntypedParams(t *testing.T) {
 	}
 }
 
+func TestTimeText(t *testing.T) {
+	eat := time.FixedZone("EAT", 3*60*60)
+	cases := []struct {
+		t    time.Time
+		want string
+	}{
+		{time.Date(2026, 11, 29, 1, 30, 0, 0, eat), "2026-11-29 01:30:00+03:00:00"},
+		{time.Date(2026, 11, 29, 1, 30, 0, 999, eat), "2026-11-29 01:30:00+03:00:00"},
+		{time.Date(2026, 11, 29, 1, 30, 0, 120000000, eat), "2026-11-29 01:30:00.12+03:00:00"},
+		{time.Date(2026, 2, 28, 20, 0, 0, 0, time.FixedZone("W", -(9*3600+30*60))), "2026-02-28 20:00:00-09:30:00"},
+		{time.Date(1890, 6, 1, 0, 10, 5, 0, time.FixedZone("LMT", 2*3600+27*60+16)), "1890-06-01 00:10:05+02:27:16"},
+		{time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC), "0001-01-01 00:00:00+00:00:00"},
+		{time.Date(12000, 1, 1, 2, 0, 0, 500000, eat), "12000-01-01 02:00:00.0005+03:00:00"},
+		{time.Date(-43, 3, 15, 1, 0, 0, 0, eat), "0044-03-15 01:00:00+03:00:00 BC"},
+		{time.Date(0, 12, 31, 23, 0, 0, 0, time.UTC), "0001-12-31 23:00:00+00:00:00 BC"},
+		{time.Date(2026, 1, 1, 0, 0, 0, 0, time.FixedZone("s", -7)), "2026-01-01 00:00:00-00:00:07"},
+	}
+	pt := newParamTypes(pgtype.NewMap())
+	for _, tc := range cases {
+		require.Equal(t, tc.want, pt.timeText(tc.t), tc.t.String())
+	}
+
+	// Years 1..9999 agree with Go's own layout, which truncates the same way.
+	rng := rand.New(rand.NewPCG(1, 2))
+	for range 20000 {
+		// Whole minutes: Go writes a negative offset under a minute as "+00:00:-07".
+		zone := time.FixedZone("z", 60*(rng.IntN(2*14*60+1)-14*60))
+		tm := time.Date(1+rng.IntN(9999), time.Month(1+rng.IntN(12)), 1+rng.IntN(28),
+			rng.IntN(24), rng.IntN(60), rng.IntN(60), rng.IntN(1_000_000_000), zone)
+		if tm.Year() < 1 || tm.Year() > 9999 {
+			continue
+		}
+		require.Equal(t, tm.Format("2006-01-02 15:04:05.999999-07:00:00"), pt.timeText(tm))
+	}
+}
+
 // The type cache is bounded; types past the bound are still classified.
 func TestParamTypesCacheBound(t *testing.T) {
 	pt := newParamTypes(pgtype.NewMap())
@@ -139,5 +183,24 @@ func BenchmarkResolveUntypedParams(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// BenchmarkUntypedEncode measures what an untyped statement's arguments
+// cost before they are sent: Frame's scan plus pgx's encoding.
+func BenchmarkUntypedEncode(b *testing.B) {
+	eat := time.FixedZone("EAT", 3*60*60)
+	now := time.Date(2026, 11, 29, 1, 30, 0, 123456789, eat)
+	in := []any{"id-1", "tenant", "partition", int64(7), now, now, true, "name"}
+	pt := newParamTypes(pgtype.NewMap())
+	args := make([]any, len(in))
+	var eqb pgx.ExtendedQueryBuilder
+	b.ReportAllocs()
+	for b.Loop() {
+		copy(args, in)
+		_ = resolveUntypedParams(pt, args)
+		if err := eqb.Build(pt.m, nil, args); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

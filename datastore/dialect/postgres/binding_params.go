@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"bytes"
 	"database/sql/driver"
 	"reflect"
 	"time"
@@ -55,7 +56,10 @@ func resolveUntypedParams(pt *paramTypes, args []any) bool {
 	for i, arg := range args {
 		switch v := arg.(type) {
 		case nil, string, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64,
-			float32, float64, time.Time:
+			float32, float64:
+			continue
+		case time.Time:
+			args[i] = pt.timeText(v)
 			continue
 		case []byte:
 			needsTypes = true
@@ -68,11 +72,129 @@ func resolveUntypedParams(pt *paramTypes, args []any) bool {
 			args[i] = value
 			arg = value
 		}
+		switch v := arg.(type) {
+		case time.Time:
+			args[i] = pt.timeText(v)
+			continue
+		case *time.Time:
+			if v != nil {
+				args[i] = pt.timeText(*v)
+				continue
+			}
+		}
 		if !needsTypes && pt.needsType(arg) {
 			needsTypes = true
 		}
 	}
 	return needsTypes
+}
+
+// timeText encodes t as text with its own wall clock and UTC offset, e.g.
+// "2026-11-29 01:30:00.123456+03:00:00".
+//
+// Untyped, pgx encodes a time.Time as timestamptz text in UTC. The server
+// reads that correctly for a timestamptz parameter, but for a timestamp
+// or date parameter it keeps the UTC wall clock, whereas pgx's typed
+// encoders (cache_statement, and the typed path used for []byte and
+// composite arguments; Frame v2 typed every parameter) send t's own wall
+// clock. With the offset in the text the server stores the same values
+// as the typed modes for every parameter type: timestamptz the instant
+// (the offset is applied), timestamp and date the wall clock (Postgres
+// ignores an offset for them). Like pgx's own encoding the text is sent as
+// an untyped string, so parameter inference and the simple protocol's
+// quoting are unchanged. Fractional seconds are truncated to microseconds,
+// as pgx truncates them.
+func (pt *paramTypes) timeText(t time.Time) string {
+	_, offset := t.Zone()
+	wall := t.UTC().Add(time.Duration(offset) * time.Second)
+	if year := wall.Year(); year >= 1 && year <= maxTextYear {
+		var b timeTextBuf
+		n := b.wallClock(wall)
+		n = b.offset(n, offset)
+		return string(b[:n])
+	}
+	// Years outside 1..9999 (BC, five digits): the wall clock as pgx writes
+	// a timestamp, then the offset before any era.
+	buf, err := pt.m.Encode(pgtype.TimestampOID, pgtype.TextFormatCode, t, nil)
+	if err != nil {
+		return t.UTC().Format(time.RFC3339Nano)
+	}
+	era := ""
+	if bytes.HasSuffix(buf, []byte(" BC")) {
+		buf, era = buf[:len(buf)-len(" BC")], " BC"
+	}
+	var b timeTextBuf
+	n := b.offset(0, offset)
+	return string(buf) + string(b[:n]) + era
+}
+
+const (
+	fieldDigits    = 2
+	fractionDigits = 6
+	secondsPerMin  = 60
+	secondsPerHour = 3600
+	decimalBase    = 10
+	maxTextYear    = 9999
+)
+
+// timeTextBuf holds "YYYY-MM-DD hh:mm:ss.ffffff+hh:mm:ss". It is written
+// by index so it stays on the stack.
+type timeTextBuf [35]byte
+
+// wallClock writes "YYYY-MM-DD hh:mm:ss[.ffffff]" of a UTC time with a
+// four-digit year and returns the length written.
+//
+//nolint:mnd // byte positions of the fixed layout
+func (b *timeTextBuf) wallClock(t time.Time) int {
+	year, month, day := t.Date()
+	hour, minute, sec := t.Clock()
+	b.digits(0, year/(decimalBase*decimalBase), fieldDigits)
+	b.digits(2, year%(decimalBase*decimalBase), fieldDigits)
+	b[4] = '-'
+	b.digits(5, int(month), fieldDigits)
+	b[7] = '-'
+	b.digits(8, day, fieldDigits)
+	b[10] = ' '
+	b.digits(11, hour, fieldDigits)
+	b[13] = ':'
+	b.digits(14, minute, fieldDigits)
+	b[16] = ':'
+	b.digits(17, sec, fieldDigits)
+	n := 19
+	if usec := t.Nanosecond() / int(time.Microsecond); usec != 0 {
+		b[n] = '.'
+		b.digits(n+1, usec, fractionDigits)
+		n += 1 + fractionDigits
+		for b[n-1] == '0' {
+			n--
+		}
+	}
+	return n
+}
+
+// offset writes a UTC offset in seconds as "+hh:mm:ss" at n and returns
+// the new length.
+//
+//nolint:mnd // byte positions of the fixed layout
+func (b *timeTextBuf) offset(n, offset int) int {
+	b[n] = '+'
+	if offset < 0 {
+		b[n], offset = '-', -offset
+	}
+	b.digits(n+1, offset/secondsPerHour, fieldDigits)
+	b[n+3] = ':'
+	b.digits(n+4, offset/secondsPerMin%secondsPerMin, fieldDigits)
+	b[n+6] = ':'
+	b.digits(n+7, offset%secondsPerMin, fieldDigits)
+	return n + 9 // len("+hh:mm:ss")
+}
+
+// digits writes v zero-padded to width digits at i.
+func (b *timeTextBuf) digits(i, v, width int) {
+	for j := i + width - 1; j >= i; j-- {
+		b[j] = byte('0' + v%decimalBase)
+		v /= decimalBase
+	}
 }
 
 // maxParamTypes bounds the per-connection cache of argument types. Go

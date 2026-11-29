@@ -30,13 +30,19 @@ type subscriber struct {
 	reference string
 	url       string
 	handlers  []SubscribeWorker
-	mode      DeliveryMode
+	// mode is written by Init and read by Mode() on the push request path and
+	// by the listener's recreate path, so it is atomic.
+	mode atomic.Int64 // DeliveryMode
 
 	// claimTrust controls metadata claim reconstruction (default TrustAll).
 	claimTrust protocol.ClaimTrustLevel
 	// honorInternalSkip maps roles=internal to tenancy Skip (default true).
 	// Secure Profile sets false so queue metadata cannot disable RLS.
 	honorInternalSkip bool
+
+	// lifecycleMu serialises Init and Stop so concurrent Init calls cannot
+	// start duplicate listeners and Stop cannot interleave with Init.
+	lifecycleMu sync.Mutex
 
 	// mu guards subscription lifecycle transitions (create/recreate/shutdown).
 	// Holding it serialises Stop() against listen()'s context-cancel path and
@@ -130,7 +136,7 @@ func (s *subscriber) Receive(ctx context.Context) (*pubsub.Message, error) {
 }
 
 func (s *subscriber) Mode() DeliveryMode {
-	return s.mode
+	return DeliveryMode(s.mode.Load())
 }
 
 func (s *subscriber) createSubscription(ctx context.Context) error {
@@ -146,7 +152,7 @@ func (s *subscriber) createSubscription(ctx context.Context) error {
 		return errors.New("subscriber URL cannot be empty")
 	}
 
-	if s.mode == DeliveryModePush {
+	if s.Mode() == DeliveryModePush {
 		return nil
 	}
 
@@ -168,8 +174,11 @@ func (s *subscriber) createSubscription(ctx context.Context) error {
 }
 
 func (s *subscriber) Init(ctx context.Context) error {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+
 	if s.isInit.Load() {
-		if s.mode == DeliveryModePush || s.loadSubscription() != nil {
+		if s.Mode() == DeliveryModePush || s.loadSubscription() != nil {
 			return nil
 		}
 	}
@@ -178,7 +187,7 @@ func (s *subscriber) Init(ctx context.Context) error {
 	if classErr != nil {
 		return classErr
 	}
-	s.mode = mode
+	s.mode.Store(int64(mode))
 
 	if mode == DeliveryModePush {
 		// Host on push://ref is documentary; warn if it disagrees with registration ref.
@@ -284,6 +293,9 @@ func (s *subscriber) Stop(ctx context.Context) error {
 
 	sctx, cancelFunc = context.WithTimeout(sctx, time.Second*1)
 	defer cancelFunc()
+
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
 
 	s.isInit.Store(false)
 

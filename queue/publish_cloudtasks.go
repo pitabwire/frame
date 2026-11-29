@@ -34,7 +34,8 @@ type createOIDCToken struct {
 }
 
 func (p *publisher) publishCloudTasks(ctx context.Context, body []byte, metadata map[string]string) error {
-	if p.ctTarget == nil || p.httpClient == nil || p.tokenSource == nil {
+	target := p.ctTarget.Load()
+	if target == nil || p.httpClient == nil || p.tokenSource == nil {
 		return errorsNotInit("cloudtasks")
 	}
 
@@ -55,23 +56,23 @@ func (p *publisher) publishCloudTasks(ctx context.Context, body []byte, metadata
 	task := createTask{
 		HTTPRequest: createHTTPRequest{
 			HTTPMethod: http.MethodPost,
-			URL:        p.ctTarget.TargetURL,
+			URL:        target.TargetURL,
 			Headers:    headers,
 			Body:       base64.StdEncoding.EncodeToString(body),
 		},
 	}
-	if p.ctTarget.OIDCSA != "" {
-		oidc := &createOIDCToken{ServiceAccountEmail: p.ctTarget.OIDCSA}
-		if p.ctTarget.OIDCAudience != "" {
-			oidc.Audience = p.ctTarget.OIDCAudience
+	if target.OIDCSA != "" {
+		oidc := &createOIDCToken{ServiceAccountEmail: target.OIDCSA}
+		if target.OIDCAudience != "" {
+			oidc.Audience = target.OIDCAudience
 		}
 		task.HTTPRequest.OIDCToken = oidc
 	}
-	if p.ctTarget.TaskID != "" {
-		task.Name = p.ctTarget.ResourceName + "/tasks/" + p.ctTarget.TaskID
+	if target.TaskID != "" {
+		task.Name = target.ResourceName + "/tasks/" + target.TaskID
 	}
-	if p.ctTarget.ScheduleDelay > 0 {
-		task.ScheduleTime = time.Now().UTC().Add(p.ctTarget.ScheduleDelay).Format(time.RFC3339)
+	if target.ScheduleDelay > 0 {
+		task.ScheduleTime = time.Now().UTC().Add(target.ScheduleDelay).Format(time.RFC3339)
 	}
 
 	payload, err := json.Marshal(createTaskRequest{Task: task})
@@ -79,7 +80,7 @@ func (p *publisher) publishCloudTasks(ctx context.Context, body []byte, metadata
 		return fmt.Errorf("queue: cloudtasks marshal: %w", err)
 	}
 
-	apiURL := p.ctTarget.CreateTaskAPIURL()
+	apiURL := target.CreateTaskAPIURL()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, apiURL, bytes.NewReader(payload))
 	if err != nil {
 		return fmt.Errorf("queue: cloudtasks request: %w", err)

@@ -201,12 +201,26 @@ with no cast) arrives as `text`.
 In the `exec` and `simple_protocol` modes a statement whose arguments
 include a `[]byte` (directly, as a named `[]byte` type, or returned by a
 `driver.Valuer`, e.g. a custom JSON type returning `json.Marshal` output)
-is described once per connection (an unnamed statement, cached, safe
-behind PgBouncer transaction mode) and its arguments are encoded by
-parameter OID: JSON text for `json`/`jsonb`, raw bytes for `bytea`. Other
-statements are unaffected. This applies with and without a tenancy
-provider (`TestBytesJSONParameters`,
+is described once per connection, in Frame's own description cache, and
+its arguments are encoded by parameter OID: JSON text for `json`/`jsonb`,
+raw bytes for `bytea`. The statement is then sent with its parameter types
+and re-parsed in the same round trip that executes it, so it is safe behind
+PgBouncer transaction mode (`TestTypedBytesBehindTransactionPoolerWithoutProvider`).
+Frame never uses pgx's `describe_exec` for this: its separate Prepare and
+unnamed Bind can reach different server connections behind a
+transaction-mode pooler. Other statements are unaffected. This applies with
+and without a tenancy provider (`TestBytesJSONParameters`,
 `TestBytesJSONRoundTripsInEveryExecMode`).
+
+Behaviour changes to note:
+- A `[]byte` bound to a `text` (or otherwise untyped, e.g. `SELECT $1`)
+  parameter in these modes is now sent as its raw bytes as text, as in the
+  typed modes, instead of `bytea` hex text (`\x...`).
+- A `driver.Valuer` argument's `Value` is called exactly once per execution.
+- Pools without a tenancy provider are now wrapped by the same driver. Reach
+  the native connection through `sql.Conn.Raw` and
+  `dialectpg.UnboundConn` (`UnboundPgxConn`, `UnboundStdlibConn`), not a
+  `*stdlib.Conn` type assertion.
 
 The binding is **re-sent with every statement**, inside transactions too.
 `ROLLBACK TO SAVEPOINT` discards a `set_config` made inside the savepoint,

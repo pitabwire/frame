@@ -15,8 +15,8 @@ func untypedMode(mode pgx.QueryExecMode) bool {
 	return mode == pgx.QueryExecModeExec || mode == pgx.QueryExecModeSimpleProtocol
 }
 
-// maxStackParams is how many original driver.Valuer arguments
-// resolveUntypedParams keeps without allocating.
+// maxStackParams is how many arguments typedArgs resolves without
+// allocating.
 const maxStackParams = 16
 
 // resolveUntypedParams prepares args for a statement sent without parameter
@@ -32,20 +32,15 @@ const maxStackParams = 16
 // and pgx encodes every argument by its parameter OID, as it did when gorm
 // prepared every statement.
 //
-// Each driver.Valuer pgx has no native encoding for is resolved here, so the
-// common case costs no extra Value call: untyped, pgx would encode exactly
-// the Value result (it calls Value and encodes the result with OID 0).
-// []byte results are kept even for a typed statement, where pgx's Valuer
-// plan would encode the same []byte by OID. Other results are put back when
-// the statement turns out to need types, so pgx's Valuer plan (with its
-// text fallback for string results) still runs on them.
+// Each driver.Valuer pgx has no native encoding for is replaced by its
+// Value result, so Value runs exactly once per argument. That is what pgx
+// would encode in either case: untyped, it calls Value and encodes the
+// result with OID 0; typed, its Valuer plan encodes the result by OID, and
+// its fallback for a string result that fails to encode is never needed
+// because pgx sends string arguments in text format, which the server
+// parses for any type.
 func resolveUntypedParams(m *pgtype.Map, args []any) bool {
 	needsTypes := false
-	var stack [maxStackParams]struct {
-		i int
-		v any
-	}
-	resolved := stack[:0]
 	for i, arg := range args {
 		switch v := arg.(type) {
 		case nil, string, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64,
@@ -59,22 +54,12 @@ func resolveUntypedParams(m *pgtype.Map, args []any) bool {
 			}
 			if _, isBytes := value.([]byte); isBytes {
 				needsTypes = true
-			} else {
-				resolved = append(resolved, struct {
-					i int
-					v any
-				}{i, arg})
 			}
 			args[i] = value
 		default:
 			if isByteSlice(v) {
 				needsTypes = true
 			}
-		}
-	}
-	if needsTypes {
-		for _, r := range resolved {
-			args[r.i] = r.v
 		}
 	}
 	return needsTypes
@@ -115,42 +100,4 @@ func isPgxOption(arg any) bool {
 		return true
 	}
 	return false
-}
-
-// typedNamedArgs is resolveUntypedParams for an untyped statement passed
-// straight to pgx stdlib (no binding). When the statement needs parameter
-// types it returns argsV led by typedMode (cache_describe, or describe_exec
-// on connections without a description cache), which makes pgx describe it
-// and encode the arguments by OID. Neither prepares a named statement, so
-// both stay correct behind transaction-mode poolers. Statements with
-// explicit pgx options are returned unchanged.
-func typedNamedArgs(m *pgtype.Map, typedMode pgx.QueryExecMode, argsV []driver.NamedValue) []driver.NamedValue {
-	if len(argsV) == 0 || isPgxOption(argsV[0].Value) {
-		return argsV
-	}
-	var stack [maxStackParams]any
-	var args []any
-	if len(argsV) <= maxStackParams {
-		args = stack[:len(argsV)]
-	} else {
-		args = make([]any, len(argsV))
-	}
-	for i := range argsV {
-		args[i] = argsV[i].Value
-	}
-	needsTypes := resolveUntypedParams(m, args)
-	if !needsTypes {
-		for i := range argsV {
-			argsV[i].Value = args[i]
-		}
-		return argsV
-	}
-	out := make([]driver.NamedValue, 0, len(argsV)+1)
-	out = append(out, driver.NamedValue{Value: typedMode})
-	for i := range argsV {
-		nv := argsV[i]
-		nv.Value = args[i]
-		out = append(out, nv)
-	}
-	return out
 }

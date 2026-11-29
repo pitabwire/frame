@@ -83,7 +83,9 @@ func (s *subscriber) processDelivery(ctx context.Context, metadata map[string]st
 func (s *subscriber) processReceivedMessage(ctx context.Context, msg *pubsub.Message) error {
 	job := workerpool.NewJob[any](func(jobCtx context.Context, _ workerpool.JobResultPipe[any]) error {
 		var err error
-		defer s.metrics.closeMessage(time.Now(), err)
+		start := time.Now()
+		// A closure, so the error is read when the job ends, not when the defer is set.
+		defer func() { s.metrics.closeMessage(start, err) }()
 
 		err = s.processDelivery(jobCtx, msg.Metadata, msg.Body)
 		if err != nil {
@@ -97,16 +99,11 @@ func (s *subscriber) processReceivedMessage(ctx context.Context, msg *pubsub.Mes
 	submitErr := s.submitWithBackPressure(ctx, job)
 	if submitErr != nil {
 		msg.Nack()
-		if workerpool.IsPoolOverload(submitErr) || ctx.Err() != nil {
-			// Still full after waiting, or shutting down: hand the message back for
-			// redelivery and keep the listener alive. A busy pool is not a fault.
-			util.Log(ctx).
-				WithField("name", s.reference).
-				WithField("url", data.RedactURL(s.url)).
-				WithError(submitErr).
-				Warn("worker pool busy, message returned for redelivery")
+		if ctx.Err() != nil {
+			// Shutting down while the pool was full: hand the message back and let the
+			// listener exit through its own context check.
 			s.metrics.closeMessage(time.Now(), submitErr)
-			return nil //nolint:nilerr // a busy pool is handled by redelivery, not a listener fault
+			return nil //nolint:nilerr // shutdown, not a listener fault
 		}
 		logger := util.Log(ctx).
 			WithField("name", s.reference).
@@ -124,22 +121,24 @@ const (
 	submitBackoffInitial = 5 * time.Millisecond
 	submitBackoffMax     = 250 * time.Millisecond
 	submitBackoffFactor  = 2
-	// submitMaxWait bounds how long a received message is held while the pool is full,
-	// well inside typical ack deadlines, so the broker does not redeliver it meanwhile.
-	submitMaxWait = 10 * time.Second
 )
 
-// submitWithBackPressure submits job, waiting with back-off while the worker pool is full.
-// The listener does not receive further messages while it waits, so a saturated pool
-// slows consumption instead of failing it. Returns the overload error if the pool stays
-// full for submitMaxWait, or the context error on shutdown.
+// submitWithBackPressure submits job, waiting with back-off for as long as the worker pool
+// stays full and ctx is alive. The caller receives nothing more while it waits, so a
+// saturated pool slows consumption instead of failing it.
+//
+// It never gives up on its own: handing the message back (Nack) would count as a delivery
+// attempt, and under sustained overload messages would reach MaxDeliver or the
+// dead-letter queue without ever being processed. A message held past its ack deadline
+// (GCP Pub/Sub's default is 10s, a JetStream consumer's ack_wait 30s) may be redelivered
+// meanwhile, which at-least-once handlers already tolerate. Returns ctx's error on
+// shutdown, or any submit error other than a full pool.
 func (s *subscriber) submitWithBackPressure(ctx context.Context, job workerpool.Job[any]) error {
 	err := workerpool.SubmitJob[any](ctx, s.workManager, job)
 	if !workerpool.IsPoolOverload(err) {
 		return err
 	}
 
-	deadline := time.Now().Add(submitMaxWait)
 	delay := submitBackoffInitial
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
@@ -151,7 +150,7 @@ func (s *subscriber) submitWithBackPressure(ctx context.Context, job workerpool.
 		}
 
 		err = workerpool.SubmitJob[any](ctx, s.workManager, job)
-		if !workerpool.IsPoolOverload(err) || time.Now().After(deadline) {
+		if !workerpool.IsPoolOverload(err) {
 			return err
 		}
 		delay = min(delay*submitBackoffFactor, submitBackoffMax)
@@ -189,7 +188,8 @@ func (s *subscriber) processDeliverySync(ctx context.Context, metadata map[strin
 		0,
 	) // retries explicitly 0 — one HTTP request must not multi-execute
 
-	if submitErr := workerpool.SubmitJob[any](ctx, s.workManager, job); submitErr != nil {
+	// Wait for capacity like the pull path; the request's context bounds the wait.
+	if submitErr := s.submitWithBackPressure(ctx, job); submitErr != nil {
 		s.metrics.closeMessage(time.Now(), submitErr)
 		return submitErr
 	}

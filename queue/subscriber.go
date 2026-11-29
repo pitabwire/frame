@@ -25,7 +25,12 @@ const (
 	subscriberReceiveErrorBackoffMaxDelay           = 30 * time.Second
 	subscriberReceiveErrorBackoffMaxConsecutiveErrs = 10
 	subscriberShutdownTimeout                       = time.Second
-	subscriberReopenTimeout                         = 30 * time.Second
+	// closeDrainTimeout bounds the wait for in-flight handlers when Close is
+	// given a context without a deadline.
+	closeDrainTimeout = 30 * time.Second
+	// drainPollInterval is how often Close checks for in-flight handlers.
+	drainPollInterval       = 10 * time.Millisecond
+	subscriberReopenTimeout = 30 * time.Second
 )
 
 type subscriber struct {
@@ -441,6 +446,45 @@ func (s *subscriber) Metrics() SubscriberMetrics {
 
 func (s *subscriber) IsIdle() bool {
 	return s.metrics.IsIdle(s.loadState())
+}
+
+// stopListener ends the listener and waits (bounded by the shutdown timeout)
+// for it to exit. The subscription stays open, so handlers already running
+// can still Ack; Stop shuts it down.
+func (s *subscriber) stopListener(ctx context.Context) {
+	s.lifecycleMu.Lock()
+	s.stopGen++
+	done := s.cancelListenerLocked()
+	s.lifecycleMu.Unlock()
+
+	if done == nil {
+		return
+	}
+	sctx, cancel := shutdownContext(ctx)
+	defer cancel()
+	select {
+	case <-done:
+	case <-sctx.Done():
+	}
+}
+
+// waitInFlight waits until no received message is still being handled, or
+// ctx ends. ActiveMessages drops only after a handled message is settled, so
+// a nil return means every Ack or Nack has been issued.
+func (s *subscriber) waitInFlight(ctx context.Context) error {
+	if s.metrics.ActiveMessages.Load() <= 0 {
+		return nil
+	}
+	ticker := time.NewTicker(drainPollInterval)
+	defer ticker.Stop()
+	for s.metrics.ActiveMessages.Load() > 0 {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+	return nil
 }
 
 // Stop ends the listener, shuts the subscription down and waits (bounded by

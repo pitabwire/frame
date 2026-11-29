@@ -335,12 +335,41 @@ func (s *queueManager) Init(ctx context.Context) error {
 	return nil
 }
 
+// Close shuts the queue system down without losing work already handed to
+// handlers:
+//  1. stop every subscriber's listener, so nothing new is received;
+//  2. wait, bounded by ctx (or closeDrainTimeout when ctx has no deadline),
+//     for in-flight handlers to finish, so they can still publish and Ack;
+//  3. shut the subscriptions down, which flushes pending Acks;
+//  4. stop the publishers last.
 func (s *queueManager) Close(ctx context.Context) error {
 	if s == nil {
 		return nil
 	}
 
+	var subs []*subscriber
+	s.subscriptionQueueMap.Range(func(key, value any) bool {
+		sub, ok := value.(*subscriber)
+		if !ok {
+			s.subscriptionQueueMap.Delete(key)
+			return true
+		}
+		subs = append(subs, sub)
+		return true
+	})
+
+	for _, sub := range subs {
+		sub.stopListener(ctx)
+	}
+	drainSubscribers(ctx, subs)
+
 	var closeErr error
+	for _, sub := range subs {
+		if err := sub.Stop(ctx); err != nil && closeErr == nil {
+			closeErr = err
+		}
+		s.subscriptionQueueMap.CompareAndDelete(sub.Ref(), sub)
+	}
 
 	s.publishQueueMap.Range(func(key, value any) bool {
 		pub, ok := value.(*publisher)
@@ -357,26 +386,34 @@ func (s *queueManager) Close(ctx context.Context) error {
 		return true
 	})
 
-	s.subscriptionQueueMap.Range(func(key, value any) bool {
-		sub, ok := value.(*subscriber)
-		if !ok {
-			s.subscriptionQueueMap.Delete(key)
-			return true
-		}
-
-		if err := sub.Stop(ctx); err != nil && closeErr == nil {
-			closeErr = err
-		}
-
-		s.subscriptionQueueMap.Delete(key)
-		return true
-	})
-
 	s.initMutex.Lock()
 	s.initialized = false
 	s.initMutex.Unlock()
 
 	return closeErr
+}
+
+// drainSubscribers waits for the in-flight handlers of subs to finish. It
+// gives up when ctx ends, or after closeDrainTimeout if ctx has no deadline;
+// messages still being handled then are redelivered by the broker.
+func drainSubscribers(ctx context.Context, subs []*subscriber) {
+	dctx, cancel := drainContext(ctx)
+	defer cancel()
+	for _, sub := range subs {
+		if err := sub.waitInFlight(dctx); err != nil {
+			util.Log(ctx).WithError(err).
+				WithField("subscriber", sub.Ref()).
+				WithField("in_flight", sub.metrics.ActiveMessages.Load()).
+				Warn("queue: closing with handlers still in flight; their messages may be redelivered")
+		}
+	}
+}
+
+func drainContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if _, ok := ctx.Deadline(); ok {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(ctx, closeDrainTimeout)
 }
 
 // ListPublishers implements Inspector.

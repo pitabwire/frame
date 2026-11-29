@@ -186,3 +186,99 @@ func (s *QueueTestSuite) TestCloseRespectsDeadlineWithStuckHandler() {
 		require.Less(t, time.Since(start), deadline+3*time.Second, "Close must honour its deadline")
 	})
 }
+
+// On SIGTERM the service context ends before Service.Stop closes the queue
+// manager. A handler running at that moment must still be able to publish
+// and Ack: neither its context nor the subscription may end before Close has
+// drained it (#722, signal path).
+func (s *QueueTestSuite) TestSignalShutdownDrainsInFlightHandler() {
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		inURL, redelivers := closeDrainQueueURL(t, dep, "sigterm-drain-in")
+		outURL, _ := closeDrainQueueURL(t, dep, "sigterm-drain-out")
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		type outcome struct{ ctxErr, pubErr error }
+		published := make(chan outcome, 1)
+
+		var svc *frame.Service
+		handler := &msgHandler{f: func(hctx context.Context, _ map[string]string, _ []byte) error {
+			close(entered)
+			<-release
+			err := svc.QueueManager().Publish(hctx, "sigterm-drain-out", []byte("follow-up"))
+			published <- outcome{ctxErr: hctx.Err(), pubErr: err}
+			return err
+		}}
+
+		// Cancelling parent stands in for the signal: NewServiceWithContext
+		// derives its signal-aware context from it.
+		parent, sigterm := context.WithCancel(context.Background())
+		defer sigterm()
+		var ctx context.Context
+		ctx, svc = frame.NewServiceWithContext(parent,
+			frame.WithName("sigterm-drain"),
+			frametests.WithNoopDriver(),
+			frame.WithRegisterPublisher("sigterm-drain-in", inURL),
+			frame.WithRegisterPublisher("sigterm-drain-out", outURL),
+			frame.WithRegisterSubscriber("sigterm-drain-in", inURL, handler),
+		)
+		require.NoError(t, svc.Run(ctx, ""))
+
+		outSub, err := pubsub.OpenSubscription(t.Context(), outURL)
+		require.NoError(t, err)
+		defer func() { _ = outSub.Shutdown(context.Background()) }()
+
+		require.NoError(t, svc.QueueManager().Publish(ctx, "sigterm-drain-in", []byte("work")))
+		select {
+		case <-entered:
+		case <-time.After(10 * time.Second):
+			t.Fatal("handler did not start")
+		}
+
+		// Signal, then stop the way Run's ctx.Done branch does.
+		sigterm()
+		stopped := make(chan struct{})
+		go func() {
+			defer close(stopped)
+			sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			svc.Stop(sctx)
+		}()
+		time.Sleep(300 * time.Millisecond)
+		close(release)
+
+		select {
+		case got := <-published:
+			require.NoError(t, got.ctxErr, "the handler context must outlive the signal until Close drains it")
+			require.NoError(t, got.pubErr, "a handler finishing after the signal must still publish")
+		case <-time.After(10 * time.Second):
+			t.Fatal("handler did not finish")
+		}
+		select {
+		case <-stopped:
+		case <-time.After(15 * time.Second):
+			t.Fatal("Stop did not return")
+		}
+
+		rctx, rcancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer rcancel()
+		msg, err := outSub.Receive(rctx)
+		require.NoError(t, err, "the follow-up must reach the out topic")
+		require.Equal(t, "follow-up", string(msg.Body))
+		msg.Ack()
+
+		if !redelivers {
+			return
+		}
+		again, err := pubsub.OpenSubscription(t.Context(), inURL)
+		require.NoError(t, err)
+		defer func() { _ = again.Shutdown(context.Background()) }()
+		wctx, wcancel := context.WithTimeout(t.Context(), 4*closeDrainAckWait)
+		defer wcancel()
+		redelivered, err := again.Receive(wctx)
+		if err == nil {
+			redelivered.Ack()
+		}
+		require.ErrorIs(t, err, context.DeadlineExceeded, "the acked message must not be redelivered")
+	})
+}

@@ -186,9 +186,14 @@ func (s *subscriber) submitWithBackPressure(
 
 // processDeliverySync runs processDelivery on the worker pool and waits for completion.
 // Used by the HTTP push handler so status can be returned on the same request.
+//
+// The message counts as in flight (ActiveMessages) until the job itself ends,
+// not until the request stops waiting: a job outlives a request whose context
+// ends, and Close must wait for it before stopping the publishers it may use.
 func (s *subscriber) processDeliverySync(ctx context.Context, metadata map[string]string, body []byte) error {
 	s.storeState(SubscriberStateProcessing)
-	s.metrics.LastActivity.Store(time.Now().UnixNano())
+	start := time.Now()
+	s.metrics.LastActivity.Store(start.UnixNano())
 	s.metrics.ActiveMessages.Add(1)
 
 	defer func() {
@@ -203,10 +208,8 @@ func (s *subscriber) processDeliverySync(ctx context.Context, metadata map[strin
 				if rec := recover(); rec != nil {
 					jobErr = fmt.Errorf("queue: handler panic: %v", rec)
 				}
-				select {
-				case done <- jobErr:
-				default:
-				}
+				s.metrics.closeMessage(start, jobErr)
+				done <- jobErr // buffered, and the only send
 			}()
 			jobErr = s.processDelivery(jobCtx, metadata, body)
 			return jobErr
@@ -216,21 +219,31 @@ func (s *subscriber) processDeliverySync(ctx context.Context, metadata map[strin
 
 	// Wait for capacity like the pull path; the request's context bounds the wait.
 	if submitErr := s.submitWithBackPressure(ctx, nil, job); submitErr != nil {
-		s.metrics.closeMessage(time.Now(), submitErr)
+		s.metrics.closeMessage(start, submitErr)
 		return submitErr
 	}
 
 	select {
 	case procErr := <-done:
-		s.metrics.closeMessage(time.Now(), procErr)
 		return procErr
 	case <-ctx.Done():
-		s.metrics.closeMessage(time.Now(), ctx.Err())
+		// The job keeps running and settles the metrics when it ends.
 		return ctx.Err()
 	}
 }
 
-// ProcessPush implements PushTarget for HTTP push delivery.
+// ProcessPush implements PushTarget for HTTP push delivery. It rejects
+// deliveries once the subscriber is stopped (Close shut it down, or it was
+// never initialised); the pusher retries them elsewhere or later.
+//
+// During Close, deliveries that arrive after the pull listeners are stopped
+// but before the subscriptions are shut down are still processed and counted
+// in the drain. Service.Stop shuts the HTTP server down before closing the
+// queue manager, so this window only matters when Close is called directly
+// while push traffic is still being served.
 func (s *subscriber) ProcessPush(ctx context.Context, metadata map[string]string, body []byte) error {
+	if !s.Initiated() {
+		return ErrSubscriberNotRunning
+	}
 	return s.processDeliverySync(ctx, metadata, body)
 }

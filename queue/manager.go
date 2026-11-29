@@ -23,6 +23,15 @@ type queueManager struct {
 	initialized          bool
 	initMutex            sync.Mutex
 
+	// runCtx is the lifetime context subscriber handlers run on, created by
+	// the first Init and cancelled by Close once the handlers have drained.
+	// It keeps the Init context's values but not its cancellation: a
+	// signal-aware Run context ends on SIGTERM before Service.Stop calls
+	// Close, and handlers must still be able to publish and Ack then.
+	// Guarded by initMutex.
+	runCtx    context.Context
+	runCancel context.CancelFunc
+
 	workPool    workerpool.Manager
 	httpClient  *http.Client
 	tokenSource oauth2.TokenSource
@@ -169,7 +178,7 @@ func (s *queueManager) AddSubscriber(
 	s.initMutex.Lock()
 	alreadyInitialized := s.initialized
 	if alreadyInitialized {
-		err := s.initSubscriber(ctx, subs)
+		err := s.initSubscriber(ctx, s.runContextLocked(ctx), subs)
 		if err != nil {
 			s.initMutex.Unlock()
 			return err
@@ -248,11 +257,25 @@ func (s *queueManager) Publish(ctx context.Context, reference string, payload an
 	return pub.Publish(ctx, payload, headers...)
 }
 
-func (s *queueManager) initSubscriber(ctx context.Context, sub Subscriber) error {
+// initSubscriber initialises sub, running its handlers on runCtx. Callers
+// hold initMutex.
+func (s *queueManager) initSubscriber(ctx, runCtx context.Context, sub Subscriber) error {
 	s.stopMutex.Lock()
 	defer s.stopMutex.Unlock()
 
+	if impl, ok := sub.(*subscriber); ok {
+		impl.setRunContext(runCtx)
+	}
 	return sub.Init(ctx)
+}
+
+// runContextLocked returns the lifetime context, creating it from ctx's
+// values on first use. Callers hold initMutex.
+func (s *queueManager) runContextLocked(ctx context.Context) context.Context {
+	if s.runCtx == nil {
+		s.runCtx, s.runCancel = context.WithCancel(context.WithoutCancel(ctx))
+	}
+	return s.runCtx
 }
 
 func (s *queueManager) initializeRegisteredPublishers(ctx context.Context) error {
@@ -286,6 +309,10 @@ func (s *queueManager) initializeRegisteredPublishers(ctx context.Context) error
 }
 
 func (s *queueManager) initializeRegisteredSubscribers(ctx context.Context) error {
+	s.initMutex.Lock()
+	runCtx := s.runContextLocked(ctx)
+	s.initMutex.Unlock()
+
 	var initErrors []error
 	s.subscriptionQueueMap.Range(func(key, value any) bool {
 		sub, ok := value.(Subscriber)
@@ -295,7 +322,7 @@ func (s *queueManager) initializeRegisteredSubscribers(ctx context.Context) erro
 				Warn("Item in subscriptionQueueMap is not of type Subscriber, skipping initialization.")
 			return true
 		}
-		if err := s.initSubscriber(ctx, sub); err != nil {
+		if err := s.initSubscriber(ctx, runCtx, sub); err != nil {
 			util.Log(ctx).WithError(err).
 				WithField("subscriber_ref", sub.Ref()).
 				WithField("subscriber_url", data.RedactURL(sub.URI())).
@@ -337,11 +364,13 @@ func (s *queueManager) Init(ctx context.Context) error {
 
 // Close shuts the queue system down without losing work already handed to
 // handlers:
-//  1. stop every subscriber's listener, so nothing new is received;
+//  1. stop every subscriber's pull listener, so nothing new is received
+//     (push deliveries are accepted until step 3, see ProcessPush);
 //  2. wait, bounded by ctx (or closeDrainTimeout when ctx has no deadline),
 //     for in-flight handlers to finish, so they can still publish and Ack;
 //  3. shut the subscriptions down, which flushes pending Acks;
-//  4. stop the publishers last.
+//  4. stop the publishers last;
+//  5. cancel the handlers' lifetime context.
 func (s *queueManager) Close(ctx context.Context) error {
 	if s == nil {
 		return nil
@@ -358,9 +387,7 @@ func (s *queueManager) Close(ctx context.Context) error {
 		return true
 	})
 
-	for _, sub := range subs {
-		sub.stopListener(ctx)
-	}
+	stopListeners(ctx, subs)
 	drainSubscribers(ctx, subs)
 
 	var closeErr error
@@ -388,9 +415,37 @@ func (s *queueManager) Close(ctx context.Context) error {
 
 	s.initMutex.Lock()
 	s.initialized = false
+	if s.runCancel != nil {
+		// Handlers still running past the drain see cancellation now.
+		s.runCancel()
+	}
+	s.runCtx, s.runCancel = nil, nil
 	s.initMutex.Unlock()
 
 	return closeErr
+}
+
+// stopListeners cancels every subscriber's pull listener, then waits for
+// them to exit against one shared shutdown bound.
+func stopListeners(ctx context.Context, subs []*subscriber) {
+	var dones []<-chan struct{}
+	for _, sub := range subs {
+		if done := sub.cancelListener(); done != nil {
+			dones = append(dones, done)
+		}
+	}
+	if len(dones) == 0 {
+		return
+	}
+	sctx, cancel := shutdownContext(ctx)
+	defer cancel()
+	for _, done := range dones {
+		select {
+		case <-done:
+		case <-sctx.Done():
+			return
+		}
+	}
 }
 
 // drainSubscribers waits for the in-flight handlers of subs to finish. It
@@ -409,6 +464,9 @@ func drainSubscribers(ctx context.Context, subs []*subscriber) {
 	}
 }
 
+// drainContext bounds the in-flight drain in Close: by ctx's own deadline
+// when it has one, otherwise by closeDrainTimeout, so a handler that never
+// returns cannot block shutdown indefinitely.
 func drainContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	if _, ok := ctx.Deadline(); ok {
 		return context.WithCancel(ctx)

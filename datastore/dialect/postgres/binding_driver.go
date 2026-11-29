@@ -256,6 +256,56 @@ func retryable(err error) error {
 	return err
 }
 
+// stmtOptions are the leading pgx option arguments of a statement. pgx's
+// Conn.Query and Conn.Exec treat them as options, not parameters, and gorm
+// relies on that (e.g. its postgres migrator prepends
+// pgx.QueryExecModeSimpleProtocol).
+type stmtOptions struct {
+	mode               pgx.QueryExecMode
+	resultFormats      pgx.QueryResultFormats
+	resultFormatsByOID pgx.QueryResultFormatsByOID
+}
+
+// parseOptions consumes leading option arguments exactly as pgx does:
+// QueryExecMode and QueryRewriter for Exec; additionally
+// QueryResultFormats and QueryResultFormatsByOID for Query. A
+// QueryRewriter (pgx.NamedArgs, pgx.StrictNamedArgs, ...) is applied.
+func (c *bindingConn) parseOptions(
+	ctx context.Context, query string, args []any, forQuery bool,
+) (string, []any, stmtOptions, error) {
+	opts := stmtOptions{mode: c.mode()}
+	var rewriter pgx.QueryRewriter
+loop:
+	for len(args) > 0 {
+		switch arg := args[0].(type) {
+		case pgx.QueryExecMode:
+			opts.mode = arg
+		case pgx.QueryRewriter:
+			rewriter = arg
+		case pgx.QueryResultFormats:
+			if !forQuery {
+				break loop
+			}
+			opts.resultFormats = arg
+		case pgx.QueryResultFormatsByOID:
+			if !forQuery {
+				break loop
+			}
+			opts.resultFormatsByOID = arg
+		default:
+			break loop
+		}
+		args = args[1:]
+	}
+	if rewriter != nil {
+		var err error
+		if query, args, err = rewriter.RewriteQuery(ctx, c.pgx(), query, args); err != nil {
+			return "", nil, opts, fmt.Errorf("rewrite query failed: %w", err)
+		}
+	}
+	return query, args, opts, nil
+}
+
 // bindingError marks a failure of the binding statement itself, as
 // opposed to the caller's statement.
 func bindingError(err error) error {
@@ -272,8 +322,12 @@ func (c *bindingConn) ExecContext(ctx context.Context, query string, argsV []dri
 		return c.Conn.ExecContext(ctx, query, argsV)
 	}
 
+	query, args, opts, err := c.parseOptions(ctx, query, namedArgs(argsV), false)
+	if err != nil {
+		return nil, err
+	}
 	_, explicitStmt := c.explicit[query]
-	if len(argsV) == 0 && !explicitStmt {
+	if len(args) == 0 && !explicitStmt {
 		// pgx runs argument-less Exec as a simple query, which may hold
 		// several statements; the extended protocol takes one at a time.
 		if stmts := splitStatements(query); len(stmts) > 1 {
@@ -285,7 +339,7 @@ func (c *bindingConn) ExecContext(ctx context.Context, query string, argsV []dri
 		}
 	}
 
-	tag, err := c.execBound(ctx, b, query, namedArgs(argsV))
+	tag, err := c.execBound(ctx, b, query, args, opts)
 	if err != nil && b.Global && !c.inTx && cannotRunInTransaction(err) {
 		// VACUUM, CREATE INDEX CONCURRENTLY, ... cannot share an implicit
 		// transaction with the binding. A match-all context may send them
@@ -301,9 +355,9 @@ func (c *bindingConn) ExecContext(ctx context.Context, query string, argsV []dri
 
 // execBound runs one statement as a {binding; statement} pipeline.
 func (c *bindingConn) execBound(
-	ctx context.Context, b dialect.TransactionBinding, query string, args []any,
+	ctx context.Context, b dialect.TransactionBinding, query string, args []any, opts stmtOptions,
 ) (pgconn.CommandTag, error) {
-	p, rr, err := c.runPipeline(ctx, b, query, args, false)
+	p, rr, err := c.runPipeline(ctx, b, query, args, false, opts)
 	if err != nil {
 		return pgconn.CommandTag{}, err
 	}
@@ -357,7 +411,7 @@ func (c *bindingConn) execMultiStatement(
 	var tag pgconn.CommandTag
 	var err error
 	for _, stmt := range stmts {
-		if tag, err = c.execBound(ctx, b, stmt, nil); err != nil {
+		if tag, err = c.execBound(ctx, b, stmt, nil, stmtOptions{mode: c.mode()}); err != nil {
 			break
 		}
 	}
@@ -395,7 +449,11 @@ func (c *bindingConn) QueryContext(ctx context.Context, query string, argsV []dr
 		return c.Conn.QueryContext(ctx, query, argsV)
 	}
 
-	p, rr, err := c.runPipeline(ctx, b, query, namedArgs(argsV), true)
+	query, args, opts, err := c.parseOptions(ctx, query, namedArgs(argsV), true)
+	if err != nil {
+		return nil, err
+	}
+	p, rr, err := c.runPipeline(ctx, b, query, args, true, opts)
 	if err != nil {
 		return nil, retryable(err)
 	}
@@ -422,14 +480,14 @@ func (c *bindingConn) mode() pgx.QueryExecMode { return c.pgx().Config().Default
 // with a single Sync and returns the statement's result reader. The caller
 // must read it and then call finishPipeline.
 func (c *bindingConn) runPipeline(
-	ctx context.Context, b dialect.TransactionBinding, query string, args []any, rows bool,
+	ctx context.Context, b dialect.TransactionBinding, query string, args []any, rows bool, opts stmtOptions,
 ) (*pgconn.Pipeline, *pgconn.ResultReader, error) {
 	var sd *pgconn.StatementDescription
 	var named bool
 	var err error
 	_, explicitStmt := c.explicit[query]
 	if rows || len(args) > 0 || explicitStmt {
-		if sd, named, err = c.describe(ctx, query); err != nil {
+		if sd, named, err = c.describe(ctx, query, opts.mode); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -444,10 +502,7 @@ func (c *bindingConn) runPipeline(
 	}
 	resultFormats := eqb.ResultFormats
 	if rows && sd != nil {
-		resultFormats = make([]int16, len(sd.Fields))
-		for i := range sd.Fields {
-			resultFormats[i] = databaseSQLResultFormats[sd.Fields[i].DataTypeOID]
-		}
+		resultFormats = chooseResultFormats(sd, opts)
 	}
 
 	sendBinding, err := c.prepareBinding(ctx, b)
@@ -500,7 +555,7 @@ func (c *bindingConn) prepareBinding(
 	var named bool
 	var err error
 	if m := c.mode(); m == pgx.QueryExecModeCacheStatement || m == pgx.QueryExecModeCacheDescribe {
-		if bsd, named, err = c.describe(ctx, b.SQL); err != nil {
+		if bsd, named, err = c.describe(ctx, b.SQL, c.mode()); err != nil {
 			return nil, bindingError(err)
 		}
 	}
@@ -518,6 +573,23 @@ func (c *bindingConn) prepareBinding(
 			p.SendQueryParams(b.SQL, beqb.ParamValues, nil, beqb.ParamFormats, beqb.ResultFormats)
 		}
 	}, nil
+}
+
+// chooseResultFormats mirrors pgx Conn.Query: explicit QueryResultFormats
+// win, then QueryResultFormatsByOID, which defaults to stdlib's formats.
+func chooseResultFormats(sd *pgconn.StatementDescription, opts stmtOptions) []int16 {
+	if opts.resultFormats != nil {
+		return opts.resultFormats
+	}
+	byOID := opts.resultFormatsByOID
+	if byOID == nil {
+		byOID = databaseSQLResultFormats
+	}
+	formats := make([]int16, len(sd.Fields))
+	for i := range sd.Fields {
+		formats[i] = byOID[sd.Fields[i].DataTypeOID]
+	}
+	return formats
 }
 
 // readResult reads and closes the next ResultReader of p.
@@ -566,11 +638,13 @@ func finishPipeline(p *pgconn.Pipeline) error {
 
 // describe returns the statement description to use for query, mirroring
 // pgx's per-mode behaviour. named reports a server-side named statement.
-func (c *bindingConn) describe(ctx context.Context, query string) (*pgconn.StatementDescription, bool, error) {
+func (c *bindingConn) describe(
+	ctx context.Context, query string, mode pgx.QueryExecMode,
+) (*pgconn.StatementDescription, bool, error) {
 	if sd, ok := c.explicit[query]; ok {
 		return sd, true, nil
 	}
-	switch c.mode() {
+	switch mode {
 	case pgx.QueryExecModeCacheStatement:
 		if sd := c.statements.get(query); sd != nil {
 			return sd, true, nil

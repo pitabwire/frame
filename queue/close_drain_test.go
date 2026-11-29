@@ -113,7 +113,12 @@ func (s *QueueTestSuite) TestCloseDrainsInFlightHandlerBeforeStoppingPublishers(
 		case <-time.After(10 * time.Second):
 			t.Fatal("handler did not finish")
 		}
-		require.NoError(t, <-closed)
+		select {
+		case closeErr := <-closed:
+			require.NoError(t, closeErr)
+		case <-time.After(15 * time.Second):
+			t.Fatal("Close did not return")
+		}
 
 		rctx, rcancel := context.WithTimeout(ctx, 10*time.Second)
 		defer rcancel()

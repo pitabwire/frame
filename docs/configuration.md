@@ -145,10 +145,10 @@ Frame reads configuration through narrow interfaces. Implement only what you nee
 | `REPLICA_DATABASE_URL` | empty | Replica database URL(s).
 | `DO_MIGRATION` | `false` | Run migrations on startup.
 | `MIGRATION_PATH` | `./migrations/0001` | Migration path.
-| `SKIP_DEFAULT_TRANSACTION` | `true` | GORM transaction default.
+| `SKIP_DEFAULT_TRANSACTION` | `true` | gorm `SkipDefaultTransaction` for config-built pools: `false` wraps each single create/update/delete in its own transaction.
 | `PREFER_SIMPLE_PROTOCOL` | `true` | pgx exec mode of config-built pools: `true` simple protocol, `false` the pgx statement cache (`exec` for the migration pool). See [Query protocol](datastore.md#query-protocol).
-| `DATABASE_MAX_IDLE_CONNECTIONS` | `2` | Max idle conns.
-| `DATABASE_MAX_OPEN_CONNECTIONS` | `5` | Max open conns.
+| `DATABASE_MAX_IDLE_CONNECTIONS` | `2` | Ignored: idle connections always return to pgxpool (see `pool.WithMaxIdle`).
+| `DATABASE_MAX_OPEN_CONNECTIONS` | `5` | Max open conns per pool.
 | `DATABASE_MAX_CONNECTION_LIFE_TIME_IN_SECONDS` | `300` | Conn max lifetime.
 | `DATABASE_LOG_QUERIES` | `false` | Enable query logging.
 | `DATABASE_SLOW_QUERY_THRESHOLD` | `200ms` | Slow query threshold.

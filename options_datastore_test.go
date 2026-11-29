@@ -270,3 +270,56 @@ func (s *DatastoreOptionsTestSuite) TestPreferSimpleProtocolConfigSelectsExecMod
 		}
 	})
 }
+
+// SKIP_DEFAULT_TRANSACTION and DATABASE_MAX_OPEN_CONNECTIONS reach the pools
+// WithDatastore builds from the configuration, and explicit pool options
+// passed to WithDatastore override them.
+func (s *DatastoreOptionsTestSuite) TestDatabaseConfigReachesPools() {
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		dsn := dep.ByIsDatabase(t.Context()).GetDS(t.Context()).String()
+		cases := []struct {
+			name     string
+			env      map[string]string
+			opts     []pool.Option
+			wantSkip bool
+			wantOpen int
+		}{
+			{"defaults", nil, nil, true, 5},
+			{"configured", map[string]string{
+				"SKIP_DEFAULT_TRANSACTION": "false", "DATABASE_MAX_OPEN_CONNECTIONS": "11",
+			}, nil, false, 11},
+			{"explicit options win", map[string]string{
+				"SKIP_DEFAULT_TRANSACTION": "false", "DATABASE_MAX_OPEN_CONNECTIONS": "11",
+			}, []pool.Option{pool.WithSkipDefaultTransaction(true), pool.WithMaxOpen(13)}, true, 13},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				for k, v := range tc.env {
+					t.Setenv(k, v)
+				}
+				t.Setenv("DATABASE_URL", dsn)
+				t.Setenv("DO_MIGRATION", "true")
+				cfg, err := config.FromEnv[config.ConfigurationDefault]()
+				require.NoError(t, err)
+
+				ctx, svc := frame.NewService(
+					frame.WithName("database-config-test"),
+					frame.WithConfig(&cfg),
+					frametests.WithNoopDriver(),
+					frame.WithTenancyProvider(nil),
+					frame.WithDatastore(tc.opts...),
+				)
+				defer svc.Stop(ctx)
+				require.Empty(t, svc.GetStartupErrors())
+
+				for _, name := range []string{datastore.DefaultPoolName, datastore.DefaultMigrationPoolName} {
+					db := svc.DatastoreManager().GetPool(ctx, name).DB(ctx, false)
+					require.Equal(t, tc.wantSkip, db.Config.SkipDefaultTransaction, "%s: SkipDefaultTransaction", name)
+					sqlDB, dbErr := db.DB()
+					require.NoError(t, dbErr)
+					require.Equal(t, tc.wantOpen, sqlDB.Stats().MaxOpenConnections, "%s: MaxOpenConnections", name)
+				}
+			})
+		}
+	})
+}

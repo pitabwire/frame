@@ -51,7 +51,15 @@ err := svc.DatastoreManager().Migrate(ctx, pool, "./migrations", &MyModel{})
 
 ## Tuning
 
-Use config or pool options:
+Use config or pool options. `frame.WithDatastore` builds its pools from the
+service configuration (`DATABASE_MAX_OPEN_CONNECTIONS`,
+`DATABASE_MAX_CONNECTION_LIFE_TIME_IN_SECONDS`, `SKIP_DEFAULT_TRANSACTION`,
+`DATABASE_LOG_QUERIES` / `DATABASE_SLOW_QUERY_THRESHOLD`; see
+[configuration](configuration.md#datastore)). Pool options passed to
+`WithDatastore` override the configuration; connections are additive.
+`DATABASE_MAX_IDLE_CONNECTIONS` is ignored. Up to v3.0.4
+`SKIP_DEFAULT_TRANSACTION` was never applied, and configured connection
+limits, lifetimes and tracing overrode explicit pool options.
 
 - Max open connections
 - Max idle connections

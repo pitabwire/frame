@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/pitabwire/frame/v3"
@@ -145,4 +146,58 @@ func appRoleDSN(t *testing.T, adminDSN string) string {
 	require.NoError(t, err)
 	u.User = url.UserPassword(role, password)
 	return u.String()
+}
+
+// migrationAdvisoryLockKey mirrors the advisory lock id the datastore pool
+// takes around Migrate.
+const migrationAdvisoryLockKey int64 = 82548391244719
+
+// Two migrations in one process in hybrid tenancy mode, each through its own
+// service and pool, as two replicas running setup would. The first service
+// stays open while the second migrates, so a session advisory lock leaked by
+// the first (#723) makes the second spin on pg_try_advisory_lock until its
+// context ends.
+func (s *DatastoreOptionsTestSuite) TestHybridModeMigrationsReleaseAdvisoryLock() {
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		dsn := dep.ByIsDatabase(t.Context()).GetDS(t.Context()).String()
+		migrationsDir := t.TempDir()
+		const budget = 30 * time.Second
+
+		migrate := func(name string) {
+			ctx, svc := frame.NewService(
+				frame.WithName(name),
+				frametests.WithNoopDriver(),
+				frame.WithTenancySecurityMode(tenancy.ModeHybrid),
+				frame.WithDatastore(pool.WithConnection(dsn, false)),
+			)
+			t.Cleanup(func() { svc.Stop(ctx) })
+			require.Empty(t, svc.GetStartupErrors())
+
+			migrateCtx, cancel := context.WithTimeout(ctx, budget)
+			defer cancel()
+			dbPool := svc.DatastoreManager().GetPool(migrateCtx, datastore.DefaultPoolName)
+			require.NoError(t, svc.DatastoreManager().Migrate(migrateCtx, dbPool, migrationsDir),
+				"%s: migration must acquire the advisory lock and finish", name)
+
+			// The pool is still open, so a leaked session lock is visible.
+			require.Zero(t, heldAdvisoryLocks(t, dsn, migrationAdvisoryLockKey),
+				"%s: advisory lock must be released when Migrate returns", name)
+		}
+
+		migrate("hybrid-migrate-first")
+		migrate("hybrid-migrate-second")
+	})
+}
+
+// heldAdvisoryLocks counts sessions holding the bigint advisory lock key.
+func heldAdvisoryLocks(t *testing.T, dsn string, key int64) int {
+	t.Helper()
+	conn, err := pgx.Connect(t.Context(), dsn)
+	require.NoError(t, err)
+	defer conn.Close(context.Background())
+	var n int
+	require.NoError(t, conn.QueryRow(t.Context(), `SELECT count(*) FROM pg_locks
+		WHERE locktype = 'advisory' AND granted AND objsubid = 1
+		  AND classid = ($1::bigint >> 32)::oid AND objid = ($1::bigint & 4294967295)::oid`, key).Scan(&n))
+	return n
 }

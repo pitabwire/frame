@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"math"
@@ -25,6 +26,7 @@ import (
 const idleTimeToMaxLifeTimeDivisor = 2
 const migrationLockRetryInterval = 200 * time.Millisecond
 const releaseHookTimeout = 5 * time.Second
+const advisoryUnlockTimeout = 5 * time.Second
 
 // Adapter is the Postgres concrete implementation of
 // dialect.DialectAdapter. Construct with New; hook registration must
@@ -351,11 +353,17 @@ func (a *Adapter) OpenConnection(
 // Retries every migrationLockRetryInterval until ctx is cancelled or
 // the lock is acquired.
 //
-// The pinned conn is acquired through pgxpool, so any registered
-// acquire hooks fire (e.g., the tenancy provider's beforeAcquire).
-// This is safe: migrations typically run without tenancy claims, so
-// the hook is a no-op. When the pinned conn is closed, AfterRelease
-// runs and clears any session state it may have set.
+// Every statement, including the unlock, runs through the tenancy
+// TransactionBinder. The release func therefore unlocks on a ctx derived
+// from the acquire ctx: it keeps the caller's values (the framework
+// migration elevation or SystemPrincipal that hybrid / fail-closed modes
+// require) but not its cancellation, because release is cleanup that must
+// run after the guarded work has finished or been cancelled.
+//
+// The lock is session-level and returning the pinned conn to the pool does
+// not end the Postgres session. If the unlock fails, release closes the
+// physical connection so the lock cannot outlive the caller on a pooled
+// session.
 func (a *Adapter) AdvisoryLock(ctx context.Context, db *gorm.DB, id int64) (func(), error) {
 	if db == nil {
 		return nil, errors.New("dialect/postgres: nil db")
@@ -382,14 +390,7 @@ func (a *Adapter) AdvisoryLock(ctx context.Context, db *gorm.DB, id int64) (func
 			return nil, fmt.Errorf("dialect/postgres: advisory lock %d: %w", id, scanErr)
 		}
 		if acquired {
-			return func() {
-				unlockCtx, cancel := context.WithTimeout(context.Background(), time.Second)
-				defer cancel()
-				_, _ = conn.ExecContext(unlockCtx, "SELECT pg_advisory_unlock($1)", id)
-				// Return the pinned conn to the pool. Postgres releases
-				// any session-level state when the conn is recycled.
-				_ = conn.Close()
-			}, nil
+			return func() { releaseAdvisoryLock(ctx, conn, id) }, nil
 		}
 		select {
 		case <-ctx.Done():
@@ -398,6 +399,61 @@ func (a *Adapter) AdvisoryLock(ctx context.Context, db *gorm.DB, id int64) (func
 		case <-ticker.C:
 		}
 	}
+}
+
+// releaseAdvisoryLock unlocks id on the pinned conn and returns the conn to
+// the pool, or destroys the physical connection when the unlock cannot be
+// confirmed.
+func releaseAdvisoryLock(lockCtx context.Context, conn *sql.Conn, id int64) {
+	// Values only: tenancy elevation must survive, cancellation must not.
+	unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(lockCtx), advisoryUnlockTimeout)
+	defer cancel()
+
+	var released bool
+	err := conn.QueryRowContext(unlockCtx, "SELECT pg_advisory_unlock($1)", id).Scan(&released)
+	if err == nil && released {
+		_ = conn.Close()
+		return
+	}
+
+	log := util.Log(unlockCtx).WithField("advisory_lock_id", id)
+	if err != nil {
+		log.WithError(err).Error("dialect/postgres: advisory unlock failed; closing session to drop the lock")
+		discardSession(unlockCtx, conn)
+		return
+	}
+	// The session did not hold the lock, so there is nothing to leak.
+	log.Warn("dialect/postgres: advisory unlock reported the lock was not held")
+	_ = conn.Close()
+}
+
+// discardSession closes the physical Postgres connection behind conn so
+// session-level state (advisory locks) ends with it. pgxpool destroys a
+// closed connection on release instead of reusing it, and ErrBadConn makes
+// database/sql drop its handle.
+func discardSession(ctx context.Context, conn *sql.Conn) {
+	rawErr := conn.Raw(func(driverConn any) error {
+		var pgxConn *pgx.Conn
+		switch c := driverConn.(type) {
+		case UnboundConn:
+			pgxConn = c.UnboundPgxConn()
+		case *stdlib.Conn:
+			pgxConn = c.Conn()
+		default:
+			util.Log(ctx).WithField("driver_conn", fmt.Sprintf("%T", driverConn)).
+				Error("dialect/postgres: unknown driver conn; advisory lock session may stay open until the pool closes")
+		}
+		if pgxConn != nil {
+			if closeErr := pgxConn.Close(ctx); closeErr != nil {
+				util.Log(ctx).WithError(closeErr).Warn("dialect/postgres: closing advisory lock session")
+			}
+		}
+		return driver.ErrBadConn
+	})
+	if rawErr != nil && !errors.Is(rawErr, driver.ErrBadConn) {
+		util.Log(ctx).WithError(rawErr).Warn("dialect/postgres: discarding advisory lock session")
+	}
+	_ = conn.Close()
 }
 
 var (

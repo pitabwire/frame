@@ -22,15 +22,26 @@ const maxStackParams = 16
 // resolveUntypedParams prepares args for a statement sent without parameter
 // types, and reports whether it must be sent with them instead.
 //
-// Without a parameter type pgx encodes a []byte as bytea (text \x... or a
-// '\x...' literal). That is right for a bytea parameter but is rejected by
-// json and jsonb (SQLSTATE 22P02), and the encoding cannot be chosen
-// without knowing the parameter's type. So a statement carrying a []byte
-// (directly, as a named []byte type, or as the result of a driver.Valuer
-// such as a custom JSON type returning json.Marshal output) is reported as
-// needing types; the caller then describes it (once per connection, cached)
-// and pgx encodes every argument by its parameter OID, as it did when gorm
-// prepared every statement.
+// Without a parameter type pgx encodes each argument by its Go type alone
+// (OID 0, text format). Two kinds of argument cannot be encoded that way:
+//
+//   - a []byte (directly, as a named []byte type, or as the result of a
+//     driver.Valuer such as a custom JSON type returning json.Marshal
+//     output). pgx encodes it as bytea, which json and jsonb reject
+//     (SQLSTATE 22P02); the right encoding depends on the parameter's type.
+//   - a value pgx has no OID-less encode plan for: structs, maps, slices
+//     without a pgx array type (named slices, []any, slices of structs),
+//     arrays and pointers to them. pgx fails with "unable to encode ...
+//     for unknown type (OID 0)". With the parameter's OID its JSON codec
+//     marshals them for json/jsonb and its array codecs encode them for
+//     arrays, as gorm's prepared mode did in Frame v2. A nil pointer, map
+//     or slice is sent as NULL and needs no type.
+//
+// Such a statement is reported as needing types; the caller then describes
+// it (once per connection, cached) and pgx encodes every argument by its
+// parameter OID. Statements whose arguments are all encodable stay on the
+// untyped path with no extra round trip; primitives are recognised by a type
+// switch and other types by a per-connection cache (see paramTypes).
 //
 // Each driver.Valuer pgx has no native encoding for is replaced by its
 // Value result, so Value runs exactly once per argument. That is what pgx
@@ -39,30 +50,81 @@ const maxStackParams = 16
 // its fallback for a string result that fails to encode is never needed
 // because pgx sends string arguments in text format, which the server
 // parses for any type.
-func resolveUntypedParams(m *pgtype.Map, args []any) bool {
+func resolveUntypedParams(pt *paramTypes, args []any) bool {
 	needsTypes := false
 	for i, arg := range args {
 		switch v := arg.(type) {
 		case nil, string, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64,
 			float32, float64, time.Time:
+			continue
 		case []byte:
 			needsTypes = true
+			continue
 		case driver.Valuer:
-			value, ok := resolveValuer(m, v)
+			value, ok := resolveValuer(pt.m, v)
 			if !ok {
 				continue
 			}
-			if _, isBytes := value.([]byte); isBytes {
-				needsTypes = true
-			}
 			args[i] = value
-		default:
-			if isByteSlice(v) {
-				needsTypes = true
-			}
+			arg = value
+		}
+		if !needsTypes && pt.needsType(arg) {
+			needsTypes = true
 		}
 	}
 	return needsTypes
+}
+
+// maxParamTypes bounds the per-connection cache of argument types. Go
+// programs bind a fixed set of types; past the bound types are classified
+// on every use instead of being cached.
+const maxParamTypes = 1024
+
+// paramTypes classifies argument types for one connection's type map.
+// A connection is used by one goroutine at a time, so it needs no lock.
+type paramTypes struct {
+	m *pgtype.Map
+	// needs caches, per Go type outside the primitive fast path, whether
+	// an argument of that type must be encoded by its parameter OID. It is
+	// filled as types are first bound; types registered on the map after
+	// that are not reconsidered.
+	needs map[reflect.Type]bool
+}
+
+func newParamTypes(m *pgtype.Map) *paramTypes {
+	return &paramTypes{m: m, needs: make(map[reflect.Type]bool)}
+}
+
+// needsType reports whether arg cannot be encoded without its parameter's
+// type (see resolveUntypedParams).
+func (pt *paramTypes) needsType(arg any) bool {
+	switch arg.(type) {
+	case nil, string, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64,
+		float32, float64, time.Time:
+		return false
+	case []byte:
+		return true
+	}
+	t := reflect.TypeOf(arg)
+	needs, ok := pt.needs[t]
+	if !ok {
+		// A named []byte has an OID-less plan (bytea) but has the same json
+		// problem as []byte.
+		needs = isByteSlice(t) || pt.m.PlanEncode(0, pgtype.TextFormatCode, arg) == nil
+		if len(pt.needs) < maxParamTypes {
+			pt.needs[t] = needs
+		}
+	}
+	// pgx encodes a nil pointer, map or slice as NULL before it looks for a
+	// plan, so it needs no type.
+	return needs && !isNilValue(arg)
+}
+
+// isNilValue reports a nil pointer, map or slice.
+func isNilValue(arg any) bool {
+	v := reflect.ValueOf(arg)
+	k := v.Kind()
+	return (k == reflect.Pointer || k == reflect.Map || k == reflect.Slice) && v.IsNil()
 }
 
 // resolveValuer returns v.Value() when pgx would call it for an untyped
@@ -86,11 +148,10 @@ func resolveValuer(m *pgtype.Map, v driver.Valuer) (driver.Value, bool) {
 	return value, true
 }
 
-// isByteSlice reports a named []byte type (json.RawMessage, type Raw []byte)
-// without a driver.Valuer, which pgx encodes through its underlying []byte.
-func isByteSlice(v any) bool {
-	t := reflect.TypeOf(v)
-	return t != nil && t.Kind() == reflect.Slice && t.Elem().Kind() == reflect.Uint8
+// isByteSlice reports a []byte kind (json.RawMessage, type Raw []byte),
+// which pgx encodes through its underlying []byte.
+func isByteSlice(t reflect.Type) bool {
+	return t.Kind() == reflect.Slice && t.Elem().Kind() == reflect.Uint8
 }
 
 // isPgxOption reports a leading pgx option argument (see parseOptions).

@@ -4,6 +4,7 @@ import (
 	"database/sql/driver"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"testing"
 	"time"
 
@@ -29,8 +30,24 @@ func (failingValuer) Value() (driver.Value, error) { return nil, errors.New("boo
 
 type namedBytes []byte
 
+type namedStrings []string
+
+type status string
+
+type composite struct {
+	A string
+	N *composite
+}
+
+// mapValuer is a driver.Valuer returning a value that is not a
+// driver.Value (pgx accepts it).
+type mapValuer struct{}
+
+func (mapValuer) Value() (driver.Value, error) { return map[string]any{"k": 1}, nil }
+
 func TestResolveUntypedParams(t *testing.T) {
 	now := time.Now()
+	str := "s"
 	var nilPtr *ptrValuer
 	cases := []struct {
 		name  string
@@ -51,29 +68,76 @@ func TestResolveUntypedParams(t *testing.T) {
 		{"failing valuer left to pgx", []any{failingValuer{}}, false, []any{failingValuer{}}},
 		{"pgx native valuer left to pgx", []any{pgtype.Text{String: "t", Valid: true}}, false,
 			[]any{pgtype.Text{String: "t", Valid: true}}},
+		{"pointers, named and basic slice types", []any{
+			&str, status("s"), []string{"a"}, &[]string{"b"}, []int64{1}, []bool{true}, time.Second,
+		}, false, nil},
+		{"struct", []any{"s", composite{A: "a"}}, true, nil},
+		{"pointer to struct", []any{&composite{N: &composite{}}}, true, nil},
+		{"nil pointer, map and slice are NULL", []any{(*composite)(nil), map[string]any(nil), []any(nil)}, false, nil},
+		{"nil and non-nil of one type", []any{(*composite)(nil), &composite{}}, true, nil},
+		{"map", []any{map[string]any{"k": 1}}, true, nil},
+		{"map of strings", []any{map[string]string{"k": "v"}}, true, nil},
+		{"pointer to map", []any{&map[string]any{}}, true, nil},
+		{"slice of structs", []any{[]composite{{A: "a"}}}, true, nil},
+		{"slice of struct pointers", []any{[]*composite{nil}}, true, nil},
+		{"[]any", []any{[]any{1, "x"}}, true, nil},
+		{"named string slice", []any{namedStrings{"a"}}, true, nil},
+		{"nested slice", []any{[][]string{{"a"}}}, true, nil},
+		{"array", []any{[2]int{1, 2}}, true, nil},
+		{"valuer returning a map", []any{mapValuer{}}, true, []any{map[string]any{"k": 1}}},
 	}
-	m := pgtype.NewMap()
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			args := append([]any(nil), tc.args...)
-			require.Equal(t, tc.typed, resolveUntypedParams(m, args))
-			require.Equal(t, tc.want, args)
+			pt := newParamTypes(pgtype.NewMap())
+			for range 2 { // classified, then served from the cache
+				args := append([]any(nil), tc.args...)
+				require.Equal(t, tc.typed, resolveUntypedParams(pt, args))
+				want := tc.want
+				if want == nil {
+					want = tc.args
+				}
+				require.Equal(t, want, args)
+			}
 		})
 	}
+}
+
+// The type cache is bounded; types past the bound are still classified.
+func TestParamTypesCacheBound(t *testing.T) {
+	pt := newParamTypes(pgtype.NewMap())
+	for i := range maxParamTypes {
+		pt.needs[reflect.ArrayOf(i+1, reflect.TypeFor[int]())] = true
+	}
+	require.True(t, pt.needsType(composite{}))
+	require.False(t, pt.needsType(status("s")))
+	require.Len(t, pt.needs, maxParamTypes)
 }
 
 // BenchmarkResolveUntypedParams measures the per-statement argument scan
 // on the untyped (exec / simple-protocol) path.
 func BenchmarkResolveUntypedParams(b *testing.B) {
-	m := pgtype.NewMap()
 	now := time.Now()
-	in := []any{"id-1", "tenant", "partition", int64(7), now, true, "name", stringValuer("a")}
-	args := make([]any, len(in))
-	b.ReportAllocs()
-	for b.Loop() {
-		copy(args, in)
-		if resolveUntypedParams(m, args) {
-			b.Fatal("unexpected typed")
-		}
+	name := "n"
+	cases := []struct {
+		name  string
+		args  []any
+		typed bool
+	}{
+		{"primitives", []any{"id-1", "tenant", "partition", int64(7), now, true, "name", stringValuer("a")}, false},
+		{"pointers and named types", []any{"id-1", &name, status("s"), []string{"a"}, &now, int64(7)}, false},
+		{"composite", []any{"id-1", composite{A: "a"}, map[string]any{"k": 1}, int64(7)}, true},
+	}
+	for _, bc := range cases {
+		b.Run(bc.name, func(b *testing.B) {
+			pt := newParamTypes(pgtype.NewMap())
+			args := make([]any, len(bc.args))
+			b.ReportAllocs()
+			for b.Loop() {
+				copy(args, bc.args)
+				if resolveUntypedParams(pt, args) != bc.typed {
+					b.Fatal("unexpected classification")
+				}
+			}
+		})
 	}
 }

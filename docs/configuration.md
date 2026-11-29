@@ -146,7 +146,7 @@ Frame reads configuration through narrow interfaces. Implement only what you nee
 | `DO_MIGRATION` | `false` | Run migrations on startup.
 | `MIGRATION_PATH` | `./migrations/0001` | Migration path.
 | `SKIP_DEFAULT_TRANSACTION` | `true` | GORM transaction default.
-| `PREFER_SIMPLE_PROTOCOL` | `true` | PG simple protocol.
+| `PREFER_SIMPLE_PROTOCOL` | `true` | pgx exec mode of config-built pools: `true` simple protocol, `false` the pgx statement cache (`exec` for the migration pool). See [Query protocol](datastore.md#query-protocol).
 | `DATABASE_MAX_IDLE_CONNECTIONS` | `2` | Max idle conns.
 | `DATABASE_MAX_OPEN_CONNECTIONS` | `5` | Max open conns.
 | `DATABASE_MAX_CONNECTION_LIFE_TIME_IN_SECONDS` | `300` | Conn max lifetime.

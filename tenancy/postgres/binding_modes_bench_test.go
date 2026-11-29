@@ -48,6 +48,13 @@ func benchModeDB(b *testing.B, dsn string, opts dialect.ConnectionOptions) *gorm
 	return db
 }
 
+// benchStructJSON is a plain struct bound to a jsonb column; pgx marshals
+// it by the parameter's type.
+type benchStructJSON struct {
+	K string `json:"k"`
+	N int    `json:"n"`
+}
+
 // BenchmarkBoundModes runs the common operations in Frame's default pool
 // mode (simple protocol) and in the pgx statement-cache mode, serially.
 func BenchmarkBoundModes(b *testing.B) {
@@ -68,6 +75,15 @@ func BenchmarkBoundModes(b *testing.B) {
 		{"insert-bytes-json", func(db *gorm.DB, _ int) error {
 			return db.Exec("INSERT INTO bench_rows (tenant_id, partition_id, name, doc) VALUES (?, 'p', 'b', ?)",
 				"tenant-5", benchBytesJSON{"k": "v", "n": 1}).Error
+		}},
+		{"point-select-pointer-arg", func(db *gorm.DB, i int) error {
+			var name string
+			id := int64(i%16000) + 1
+			return db.Raw("SELECT name FROM bench_rows WHERE id = ?", &id).Scan(&name).Error
+		}},
+		{"insert-struct-json", func(db *gorm.DB, _ int) error {
+			return db.Exec("INSERT INTO bench_rows (tenant_id, partition_id, name, doc) VALUES (?, 'p', 'c', ?)",
+				"tenant-5", benchStructJSON{K: "v", N: 1}).Error
 		}},
 		{"nested-tx-ok", func(db *gorm.DB, i int) error {
 			return db.Transaction(func(tx *gorm.DB) error {

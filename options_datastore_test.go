@@ -9,8 +9,10 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/pitabwire/frame/v3"
+	"github.com/pitabwire/frame/v3/config"
 	"github.com/pitabwire/frame/v3/datastore"
 	"github.com/pitabwire/frame/v3/datastore/dialect"
+	dialectpg "github.com/pitabwire/frame/v3/datastore/dialect/postgres"
 	"github.com/pitabwire/frame/v3/datastore/pool"
 	"github.com/pitabwire/frame/v3/frametests"
 	"github.com/pitabwire/frame/v3/frametests/definition"
@@ -200,4 +202,71 @@ func heldAdvisoryLocks(t *testing.T, dsn string, key int64) int {
 		WHERE locktype = 'advisory' AND granted AND objsubid = 1
 		  AND classid = ($1::bigint >> 32)::oid AND objid = ($1::bigint & 4294967295)::oid`, key).Scan(&n))
 	return n
+}
+
+// poolExecMode returns the pgx exec mode of a connection of the named pool.
+func poolExecMode(ctx context.Context, t *testing.T, svc *frame.Service, name string) pgx.QueryExecMode {
+	t.Helper()
+	p := svc.DatastoreManager().GetPool(ctx, name)
+	require.NotNil(t, p, "pool %s", name)
+	sqlDB, err := p.DB(ctx, false).DB()
+	require.NoError(t, err)
+	conn, err := sqlDB.Conn(ctx)
+	require.NoError(t, err)
+	defer conn.Close()
+	var mode pgx.QueryExecMode
+	require.NoError(t, conn.Raw(func(dc any) error {
+		mode = dc.(dialectpg.UnboundConn).UnboundPgxConn().Config().DefaultQueryExecMode
+		return nil
+	}))
+	return mode
+}
+
+// PREFER_SIMPLE_PROTOCOL (config.ConfigurationDatabase.PreferSimpleProtocol)
+// selects the exec mode of pools built from the service configuration. An
+// explicit pool.WithPreferSimpleProtocol passed to WithDatastore wins.
+func (s *DatastoreOptionsTestSuite) TestPreferSimpleProtocolConfigSelectsExecMode() {
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		dsn := dep.ByIsDatabase(t.Context()).GetDS(t.Context()).String()
+		cases := []struct {
+			name      string
+			env       string
+			opts      []pool.Option
+			want      pgx.QueryExecMode
+			migrateTo pgx.QueryExecMode
+		}{
+			{"default", "", nil, pgx.QueryExecModeSimpleProtocol, pgx.QueryExecModeSimpleProtocol},
+			{"true", "true", nil, pgx.QueryExecModeSimpleProtocol, pgx.QueryExecModeSimpleProtocol},
+			{"false", "false", nil, pgx.QueryExecModeCacheStatement, pgx.QueryExecModeExec},
+			{"false, option overrides", "false", []pool.Option{pool.WithPreferSimpleProtocol(true)},
+				pgx.QueryExecModeSimpleProtocol, pgx.QueryExecModeSimpleProtocol},
+			{"true, option overrides", "true", []pool.Option{pool.WithPreferSimpleProtocol(false)},
+				pgx.QueryExecModeCacheStatement, pgx.QueryExecModeExec},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if tc.env != "" {
+					t.Setenv("PREFER_SIMPLE_PROTOCOL", tc.env)
+				}
+				t.Setenv("DATABASE_URL", dsn)
+				t.Setenv("DO_MIGRATION", "true")
+				cfg, err := config.FromEnv[config.ConfigurationDefault]()
+				require.NoError(t, err)
+
+				ctx, svc := frame.NewService(
+					frame.WithName("prefer-simple-protocol-test"),
+					frame.WithConfig(&cfg),
+					frametests.WithNoopDriver(),
+					frame.WithTenancyProvider(nil),
+					frame.WithDatastore(tc.opts...),
+				)
+				defer svc.Stop(ctx)
+				require.Empty(t, svc.GetStartupErrors())
+
+				require.Equal(t, tc.want, poolExecMode(ctx, t, svc, datastore.DefaultPoolName))
+				require.Equal(t, tc.migrateTo, poolExecMode(ctx, t, svc, datastore.DefaultMigrationPoolName),
+					"the migration pool never uses the statement cache")
+			})
+		}
+	})
 }

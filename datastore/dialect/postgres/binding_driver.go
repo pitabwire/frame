@@ -105,6 +105,7 @@ func (c *bindingConnector) Connect(ctx context.Context) (driver.Conn, error) {
 		binder:       c.binder,
 		statements:   caches.statements,
 		descriptions: caches.descriptions,
+		params:       caches.params,
 		execMode:     caches.execMode,
 	}, nil
 }
@@ -120,6 +121,8 @@ const defaultBoundCacheCapacity = 512
 type connCaches struct {
 	statements   *sdCache
 	descriptions *sdCache
+	// params classifies argument types for the untyped exec modes.
+	params *paramTypes
 	// execMode is the connection's DefaultQueryExecMode. pgx.Conn.Config
 	// returns a deep copy, too costly to call per statement.
 	execMode pgx.QueryExecMode
@@ -149,6 +152,7 @@ func cachesFor(conn *pgx.Conn) *connCaches {
 	fresh := &connCaches{
 		statements:   newSDCache(capacity),
 		descriptions: newSDCache(descCapacity),
+		params:       newParamTypes(conn.TypeMap()),
 		execMode:     cfg.DefaultQueryExecMode,
 	}
 	v, loaded := connCacheRegistry.LoadOrStore(key, fresh)
@@ -214,6 +218,8 @@ type bindingConn struct {
 	statements *sdCache
 	// descriptions caches unnamed statement descriptions (cache_describe).
 	descriptions *sdCache
+	// params: see connCaches.
+	params *paramTypes
 	// execMode: see connCaches.
 	execMode pgx.QueryExecMode
 
@@ -369,7 +375,7 @@ func (c *bindingConn) typedArgs(query string, argsV []driver.NamedValue) []any {
 	for i := range argsV {
 		args[i] = argsV[i].Value
 	}
-	if resolveUntypedParams(c.pgx().TypeMap(), args) {
+	if resolveUntypedParams(c.params, args) {
 		return append([]any(nil), args...)
 	}
 	for i := range argsV {
@@ -800,9 +806,9 @@ func (c *bindingConn) runPipeline(
 	_, explicitStmt := c.explicit[query]
 	if rows || len(args) > 0 || explicitStmt {
 		mode := opts.mode
-		if !explicitStmt && !opts.modeSet && untypedMode(mode) && resolveUntypedParams(c.pgx().TypeMap(), args) {
-			// A []byte parameter can only be encoded by its type (json
-			// text or bytea): describe once per connection, unnamed.
+		if !explicitStmt && !opts.modeSet && untypedMode(mode) && resolveUntypedParams(c.params, args) {
+			// A []byte or composite parameter can only be encoded by its
+			// type: describe once per connection, unnamed.
 			mode = pgx.QueryExecModeCacheDescribe
 		}
 		if sd, named, err = c.describe(ctx, query, mode); err != nil {

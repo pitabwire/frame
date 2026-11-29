@@ -11,7 +11,9 @@ import (
 	"github.com/pitabwire/frame/v3/data"
 	"github.com/pitabwire/frame/v3/datastore/pool"
 	"github.com/pitabwire/frame/v3/frametests/definition"
+	"github.com/pitabwire/frame/v3/tenancy"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 type jsonMapRow struct {
@@ -178,4 +180,108 @@ func (s *SaturationTestSuite) TestBytesJSONRoundTripsInEveryExecMode() {
 			})
 		}
 	})
+}
+
+type compositeAddr struct {
+	Street string `json:"street"`
+	Zip    int    `json:"zip"`
+}
+
+type compositeProfile struct {
+	Name  string          `json:"name"`
+	Addr  compositeAddr   `json:"addr"`
+	Ptr   *compositeAddr  `json:"ptr"`
+	Items []compositeAddr `json:"items"`
+	Meta  map[string]any  `json:"meta"`
+}
+
+type compositeTags []string
+
+type compositeRow struct {
+	ID   int64  `gorm:"primaryKey"`
+	Doc  []byte `gorm:"type:jsonb"`
+	Tags []byte `gorm:"type:text[]"`
+	Blob []byte `gorm:"type:bytea"`
+	Note string
+}
+
+// TestCompositeValuesRoundTripInEveryExecMode binds structs, maps, slices
+// and pointers to them through every exec mode the pool can select, with and
+// without the default tenancy provider. pgx has no OID-less encoding for
+// them; they bind by the described parameter type.
+func (s *SaturationTestSuite) TestCompositeValuesRoundTripInEveryExecMode() {
+	modes := []struct {
+		name string
+		opts []pool.Option
+	}{
+		{"pool defaults", nil},
+		{"simple protocol", []pool.Option{
+			pool.WithPreferSimpleProtocol(true), pool.WithPreparedStatements(false)}},
+		{"extended protocol exec", []pool.Option{
+			pool.WithPreferSimpleProtocol(false), pool.WithPreparedStatements(false)}},
+		{"extended protocol statement cache", []pool.Option{
+			pool.WithPreferSimpleProtocol(false), pool.WithPreparedStatements(true)}},
+	}
+	profile := compositeProfile{
+		Name: "p", Addr: compositeAddr{Street: "main", Zip: 1}, Ptr: &compositeAddr{Street: "ptr"},
+		Items: []compositeAddr{{Street: "i"}}, Meta: map[string]any{"deep": map[string]any{"z": true}},
+	}
+	const profileJSON = `{"name":"p","addr":{"street":"main","zip":1},"ptr":{"street":"ptr","zip":0},
+		"items":[{"street":"i","zip":0}],"meta":{"deep":{"z":true}}}`
+
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		for _, provider := range []string{"no provider", "default provider"} {
+			for _, tc := range modes {
+				t.Run(provider+"/"+tc.name, func(t *testing.T) {
+					ctx := t.Context()
+					dsn := dep.ByIsDatabase(ctx).GetDS(ctx).String()
+					var p pool.Pool
+					if provider == "no provider" {
+						p = pool.NewPool(ctx, pool.WithTenancyProvider(nil))
+					} else {
+						p = pool.NewPool(ctx)
+						ctx = tenancy.WithClaims(ctx, &tenancy.Claims{Skip: true})
+					}
+					require.NoError(t, p.AddConnection(ctx,
+						append([]pool.Option{pool.WithConnection(dsn, false)}, tc.opts...)...))
+					defer p.Close(context.Background())
+
+					db := p.DB(ctx, false)
+					require.NoError(t, db.Migrator().DropTable(&compositeRow{}))
+					require.NoError(t, db.AutoMigrate(&compositeRow{}))
+
+					row := &compositeRow{Note: "n"}
+					require.NoError(t, db.Create(row).Error)
+					require.NoError(t, db.Model(row).Updates(map[string]any{"doc": profile, "note": "u"}).Error)
+					requireText(t, db, row.ID, "doc", func(got string) { require.JSONEq(t, profileJSON, got) })
+
+					require.NoError(t, db.Model(row).Update("doc", &map[string]compositeAddr{"k": {Zip: 2}}).Error)
+					requireText(t, db, row.ID, "doc", func(got string) {
+						require.JSONEq(t, `{"k":{"street":"","zip":2}}`, got)
+					})
+
+					// gorm expands slice arguments itself; bind one through database/sql.
+					sqlDB, err := db.DB()
+					require.NoError(t, err)
+					_, err = sqlDB.ExecContext(ctx, "UPDATE composite_rows SET tags = $1, blob = $2 WHERE id = $3",
+						compositeTags{"a", "b"}, []byte{0, 1}, row.ID)
+					require.NoError(t, err)
+					requireText(t, db, row.ID, "tags", func(got string) { require.Equal(t, "{a,b}", got) })
+					requireText(t, db, row.ID, "blob", func(got string) { require.Equal(t, `\x0001`, got) })
+
+					var n int64
+					require.NoError(t, db.Model(&compositeRow{}).
+						Where("doc @> ?", map[string]any{"k": map[string]any{"zip": 2}}).Count(&n).Error)
+					require.Equal(t, int64(1), n)
+				})
+			}
+		}
+	})
+}
+
+func requireText(t *testing.T, db *gorm.DB, id int64, column string, check func(string)) {
+	t.Helper()
+	var got string
+	require.NoError(t, db.Raw("SELECT "+column+"::text FROM composite_rows WHERE id = ?", id).Scan(&got).Error)
+	check(got)
 }

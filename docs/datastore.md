@@ -196,6 +196,18 @@ server's parameter inference. That is the same for ordinary columns and
 casts, but an argument whose type cannot be inferred (e.g. `SELECT $1`
 with no cast) arrives as `text`.
 
+**`[]byte` parameters are typed.** Without a parameter type pgx encodes a
+`[]byte` as `bytea` (`\x...`), which `json`/`jsonb` reject with `22P02`.
+In the `exec` and `simple_protocol` modes a statement whose arguments
+include a `[]byte` (directly, as a named `[]byte` type, or returned by a
+`driver.Valuer`, e.g. a custom JSON type returning `json.Marshal` output)
+is described once per connection (an unnamed statement, cached, safe
+behind PgBouncer transaction mode) and its arguments are encoded by
+parameter OID: JSON text for `json`/`jsonb`, raw bytes for `bytea`. Other
+statements are unaffected. This applies with and without a tenancy
+provider (`TestBytesJSONParameters`,
+`TestBytesJSONRoundTripsInEveryExecMode`).
+
 The binding is **re-sent with every statement**, inside transactions too.
 `ROLLBACK TO SAVEPOINT` discards a `set_config` made inside the savepoint,
 so re-sending means no statement can ever run unbound. It costs no round

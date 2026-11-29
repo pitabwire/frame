@@ -103,9 +103,10 @@ func (c *bindingConnector) Connect(ctx context.Context) (driver.Conn, error) {
 	return &bindingConn{
 		Conn:         sc,
 		binder:       c.binder,
-		explicit:     map[string]*pgconn.StatementDescription{},
 		statements:   caches.statements,
 		descriptions: caches.descriptions,
+		execMode:     caches.execMode,
+		typedMode:    caches.typedMode,
 	}, nil
 }
 
@@ -120,6 +121,12 @@ const defaultBoundCacheCapacity = 512
 type connCaches struct {
 	statements   *sdCache
 	descriptions *sdCache
+	// execMode is the connection's DefaultQueryExecMode. pgx.Conn.Config
+	// returns a deep copy, too costly to call per statement.
+	execMode pgx.QueryExecMode
+	// typedMode is the mode pgx runs a statement in when its []byte
+	// arguments need parameter types (see typedNamedArgs).
+	typedMode pgx.QueryExecMode
 }
 
 //nolint:gochecknoglobals // registry keyed by the lifetime of pgx connections
@@ -134,15 +141,24 @@ func cachesFor(conn *pgx.Conn) *connCaches {
 			return cc
 		}
 	}
-	capacity := conn.Config().StatementCacheCapacity
+	cfg := conn.Config()
+	capacity := cfg.StatementCacheCapacity
 	if capacity <= 0 {
 		capacity = defaultBoundCacheCapacity
 	}
-	descCapacity := conn.Config().DescriptionCacheCapacity
+	// pgx refuses cache_describe without a description cache.
+	typedMode := pgx.QueryExecModeCacheDescribe
+	descCapacity := cfg.DescriptionCacheCapacity
 	if descCapacity <= 0 {
 		descCapacity = defaultBoundCacheCapacity
+		typedMode = pgx.QueryExecModeDescribeExec
 	}
-	fresh := &connCaches{statements: newSDCache(capacity), descriptions: newSDCache(descCapacity)}
+	fresh := &connCaches{
+		statements:   newSDCache(capacity),
+		descriptions: newSDCache(descCapacity),
+		execMode:     cfg.DefaultQueryExecMode,
+		typedMode:    typedMode,
+	}
 	v, loaded := connCacheRegistry.LoadOrStore(key, fresh)
 	if !loaded {
 		runtime.AddCleanup(conn, func(k weak.Pointer[pgx.Conn]) { connCacheRegistry.Delete(k) }, key)
@@ -199,12 +215,15 @@ type bindingConn struct {
 	txBound   bool
 	txBinding dialect.TransactionBinding
 
-	// explicit holds statements prepared through PrepareContext.
+	// explicit holds statements prepared through PrepareContext (nil
+	// until the first).
 	explicit map[string]*pgconn.StatementDescription
 	// statements caches named server-side statements (cache_statement).
 	statements *sdCache
 	// descriptions caches unnamed statement descriptions (cache_describe).
 	descriptions *sdCache
+	// execMode and typedMode: see connCaches.
+	execMode, typedMode pgx.QueryExecMode
 
 	// Reused query builders (a conn is used by one goroutine at a time).
 	eqb, beqb pgx.ExtendedQueryBuilder
@@ -231,7 +250,7 @@ func (c *bindingConn) syncTxState() {
 // bindingFor resolves the binding for ctx and checks it against the open
 // transaction's binding, if any.
 func (c *bindingConn) bindingFor(ctx context.Context) (dialect.TransactionBinding, error) {
-	b, err := c.binder(ctx)
+	b, err := c.resolve(ctx)
 	if err != nil {
 		return dialect.TransactionBinding{}, err
 	}
@@ -246,6 +265,14 @@ func (c *bindingConn) bindingFor(ctx context.Context) (dialect.TransactionBindin
 		}
 	}
 	return b, nil
+}
+
+// resolve runs the binder; a connection without one binds nothing.
+func (c *bindingConn) resolve(ctx context.Context) (dialect.TransactionBinding, error) {
+	if c.binder == nil {
+		return dialect.TransactionBinding{}, nil
+	}
+	return c.binder(ctx)
 }
 
 // unboundKind says whether and how a statement is sent without the binding.
@@ -285,6 +312,8 @@ const (
 func (c *bindingConn) sendUnbound(query string, nargs int) unboundKind {
 	var kind unboundKind
 	switch {
+	case c.binder == nil:
+		return sendBound // nothing is bound
 	case c.pgx().PgConn().TxStatus() == 'E':
 		kind = sendUnboundUnchecked
 	case nargs > 0:
@@ -319,6 +348,16 @@ func (c *bindingConn) singleStatement(query string) bool {
 	return len(splitStatements(query)) <= 1
 }
 
+// typedArgs applies typedNamedArgs to a statement sent straight to pgx.
+// Text holding several statements is left untyped: the extended protocol
+// that typing needs takes one statement at a time.
+func (c *bindingConn) typedArgs(query string, argsV []driver.NamedValue) []driver.NamedValue {
+	if len(argsV) == 0 || !untypedMode(c.execMode) || !c.singleStatement(query) {
+		return argsV
+	}
+	return typedNamedArgs(c.pgx().TypeMap(), c.typedMode, argsV)
+}
+
 // checkUnbound runs the binding check an unbound statement still needs.
 func (c *bindingConn) checkUnbound(ctx context.Context, kind unboundKind) error {
 	if kind != sendUnboundChecked {
@@ -348,7 +387,9 @@ func retryable(err error) error {
 // relies on that (e.g. its postgres migrator prepends
 // pgx.QueryExecModeSimpleProtocol).
 type stmtOptions struct {
-	mode               pgx.QueryExecMode
+	mode pgx.QueryExecMode
+	// modeSet reports a mode passed by the caller, which is honoured as is.
+	modeSet            bool
 	resultFormats      pgx.QueryResultFormats
 	resultFormatsByOID pgx.QueryResultFormatsByOID
 }
@@ -366,7 +407,7 @@ loop:
 	for len(args) > 0 {
 		switch arg := args[0].(type) {
 		case pgx.QueryExecMode:
-			opts.mode = arg
+			opts.mode, opts.modeSet = arg, true
 		case pgx.QueryRewriter:
 			rewriter = arg
 		case pgx.QueryResultFormats:
@@ -414,7 +455,7 @@ func (c *bindingConn) ExecContext(ctx context.Context, query string, argsV []dri
 		return nil, err
 	}
 	if b.IsZero() {
-		return c.Conn.ExecContext(ctx, query, argsV)
+		return c.Conn.ExecContext(ctx, query, c.typedArgs(query, argsV))
 	}
 
 	query, args, opts, err := c.parseOptions(ctx, query, namedArgs(argsV), false)
@@ -656,7 +697,7 @@ func (c *bindingConn) QueryContext(ctx context.Context, query string, argsV []dr
 		return nil, err
 	}
 	if b.IsZero() {
-		return c.Conn.QueryContext(ctx, query, argsV)
+		return c.Conn.QueryContext(ctx, query, c.typedArgs(query, argsV))
 	}
 
 	query, args, opts, err := c.parseOptions(ctx, query, namedArgs(argsV), true)
@@ -701,7 +742,7 @@ func (c *bindingConn) QueryContext(ctx context.Context, query string, argsV []dr
 	return r, nil
 }
 
-func (c *bindingConn) mode() pgx.QueryExecMode { return c.pgx().Config().DefaultQueryExecMode }
+func (c *bindingConn) mode() pgx.QueryExecMode { return c.execMode }
 
 // runPipeline sends {binding; statement} in one extended-protocol pipeline
 // with a single Sync and returns the statement's result reader. The caller
@@ -714,7 +755,13 @@ func (c *bindingConn) runPipeline(
 	var err error
 	_, explicitStmt := c.explicit[query]
 	if rows || len(args) > 0 || explicitStmt {
-		if sd, named, err = c.describe(ctx, query, opts.mode); err != nil {
+		mode := opts.mode
+		if !explicitStmt && !opts.modeSet && untypedMode(mode) && resolveUntypedParams(c.pgx().TypeMap(), args) {
+			// A []byte parameter can only be encoded by its type (json
+			// text or bytea): describe once per connection, unnamed.
+			mode = pgx.QueryExecModeCacheDescribe
+		}
+		if sd, named, err = c.describe(ctx, query, mode); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -926,7 +973,7 @@ func boundStatementName(query string) string {
 
 // BeginTx implements driver.ConnBeginTx.
 func (c *bindingConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
-	b, err := c.binder(ctx)
+	b, err := c.resolve(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1042,6 +1089,9 @@ func (c *bindingConn) PrepareContext(ctx context.Context, query string) (driver.
 	sd, err := c.pgx().Prepare(ctx, name, query)
 	if err != nil {
 		return nil, retryable(err)
+	}
+	if c.explicit == nil {
+		c.explicit = map[string]*pgconn.StatementDescription{}
 	}
 	c.explicit[name] = sd
 	return &bindingStmt{conn: c, name: name, numInput: len(sd.ParamOIDs)}, nil

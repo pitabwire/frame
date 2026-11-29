@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -24,20 +25,30 @@ import (
 
 const responseDrainLimit = 1 << defaultMaxBodyMiB
 
+// errPublisherNotInitialized is returned by Publish before Init and after Stop.
+var errPublisherNotInitialized = errors.New("publisher is not initialized")
+
 type publisher struct {
 	reference string
 	url       string
-	kind      PublishKind
 
-	topic  *pubsub.Topic
-	isInit atomic.Bool
+	// lifecycleMu serialises Init and Stop. Publish and As never take it:
+	// they read the atomics below, so an in-flight Publish racing Stop sees
+	// either the live topic or nil, never a torn write.
+	lifecycleMu sync.Mutex
+	kind        atomic.Int64 // PublishKind
+	topic       atomic.Pointer[pubsub.Topic]
+	isInit      atomic.Bool
 
 	httpClient  *http.Client
 	tokenSource oauth2.TokenSource
 	serviceName string
 
-	ceConfig *cloudEventsPublishConfig
-	ctTarget *CloudTasksTarget
+	// openTopic opens gocloud topics; tests override it. nil means pubsub.OpenTopic.
+	openTopic func(ctx context.Context, url string) (*pubsub.Topic, error)
+
+	ceConfig atomic.Pointer[cloudEventsPublishConfig]
+	ctTarget atomic.Pointer[CloudTasksTarget]
 }
 
 func newPublisher(reference string, queueURL string) *publisher {
@@ -74,7 +85,7 @@ func (p *publisher) Publish(ctx context.Context, payload any, headers ...map[str
 		return err
 	}
 
-	switch p.kind {
+	switch kind := PublishKind(p.kind.Load()); kind {
 	case PublishKindGoCloud:
 		return p.publishGoCloud(ctx, message, metadata)
 	case PublishKindCloudEventsHTTP:
@@ -82,14 +93,14 @@ func (p *publisher) Publish(ctx context.Context, payload any, headers ...map[str
 	case PublishKindCloudTasks:
 		return p.publishCloudTasks(ctx, message, metadata)
 	default:
-		return fmt.Errorf("queue: unknown publish kind %v", p.kind)
+		return fmt.Errorf("queue: unknown publish kind %v", kind)
 	}
 }
 
 func (p *publisher) publishGoCloud(ctx context.Context, message []byte, metadata map[string]string) error {
-	topic := p.topic
+	topic := p.topic.Load()
 	if topic == nil {
-		return errors.New("publisher is not initialized")
+		return errPublisherNotInitialized
 	}
 	return topic.Send(ctx, &pubsub.Message{
 		Body:     message,
@@ -98,6 +109,9 @@ func (p *publisher) publishGoCloud(ctx context.Context, message []byte, metadata
 }
 
 func (p *publisher) Init(ctx context.Context) error {
+	p.lifecycleMu.Lock()
+	defer p.lifecycleMu.Unlock()
+
 	if p.alreadyInit() {
 		return nil
 	}
@@ -106,7 +120,7 @@ func (p *publisher) Init(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	p.kind = kind
+	p.kind.Store(int64(kind))
 
 	if initErr := p.initByKind(ctx, kind); initErr != nil {
 		// Drivers echo the full URL (credentials included) in their errors.
@@ -121,8 +135,8 @@ func (p *publisher) alreadyInit() bool {
 	if !p.isInit.Load() {
 		return false
 	}
-	if p.kind == PublishKindGoCloud {
-		return p.topic != nil
+	if PublishKind(p.kind.Load()) == PublishKindGoCloud {
+		return p.topic.Load() != nil
 	}
 	return true
 }
@@ -130,11 +144,15 @@ func (p *publisher) alreadyInit() bool {
 func (p *publisher) initByKind(ctx context.Context, kind PublishKind) error {
 	switch kind {
 	case PublishKindGoCloud:
-		topic, err := pubsub.OpenTopic(ctx, p.url)
+		open := p.openTopic
+		if open == nil {
+			open = pubsub.OpenTopic
+		}
+		topic, err := open(ctx, p.url)
 		if err != nil {
 			return err
 		}
-		p.topic = topic
+		p.topic.Store(topic)
 		return nil
 	case PublishKindCloudEventsHTTP:
 		return p.initCloudEvents()
@@ -153,7 +171,7 @@ func (p *publisher) initCloudEvents() error {
 	if p.httpClient == nil {
 		return fmt.Errorf("publisher %s: cloudevents: HTTP client not configured", p.reference)
 	}
-	p.ceConfig = cfg
+	p.ceConfig.Store(cfg)
 	return nil
 }
 
@@ -168,7 +186,7 @@ func (p *publisher) initCloudTasks() error {
 	if p.httpClient == nil {
 		return fmt.Errorf("publisher %s: cloudtasks: HTTP client not configured", p.reference)
 	}
-	p.ctTarget = target
+	p.ctTarget.Store(target)
 	return nil
 }
 
@@ -192,35 +210,39 @@ func (p *publisher) Stop(ctx context.Context) error {
 	sctx, cancelFunc = context.WithTimeout(sctx, time.Second*defaultPublisherShutdownTimeoutSeconds)
 	defer cancelFunc()
 
+	p.lifecycleMu.Lock()
+	defer p.lifecycleMu.Unlock()
+
 	p.isInit.Store(false)
+	p.ceConfig.Store(nil)
+	p.ctTarget.Store(nil)
 
-	if p.topic == nil {
+	// Swap detaches the topic atomically, so concurrent Stop calls shut it
+	// down exactly once and in-flight Publish calls holding the old pointer
+	// get gocloud's clean "topic has been Shutdown" error.
+	topic := p.topic.Swap(nil)
+	if topic == nil {
 		return nil
 	}
 
+	// mem:// topics are shared process-wide by the gocloud URL opener;
+	// shutting one down would break every other publisher/subscriber on it.
 	if strings.HasPrefix(strings.ToLower(p.url), "mem://") {
-		p.topic = nil
 		return nil
 	}
 
-	err := p.topic.Shutdown(sctx)
-	if err != nil {
-		if isTopicAlreadyShutdownErr(err) {
-			p.topic = nil
-			return nil
-		}
+	if err := topic.Shutdown(sctx); err != nil && !isTopicAlreadyShutdownErr(err) {
 		return err
 	}
-
-	p.topic = nil
 	return nil
 }
 
 func (p *publisher) As(i any) bool {
-	if p.topic == nil {
+	topic := p.topic.Load()
+	if topic == nil {
 		return false
 	}
-	return p.topic.As(i)
+	return topic.As(i)
 }
 
 func isTopicAlreadyShutdownErr(err error) bool {

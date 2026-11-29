@@ -61,13 +61,14 @@ func parseCloudEventsPublishConfig(rawURL, publisherRef, serviceName string) (*c
 }
 
 func (p *publisher) publishCloudEvents(ctx context.Context, body []byte, metadata map[string]string) error {
-	if p.ceConfig == nil || p.httpClient == nil {
+	cfg := p.ceConfig.Load()
+	if cfg == nil || p.httpClient == nil {
 		return errorsNotInit("cloudevents")
 	}
 
 	eventType := metadata["ce-type"]
 	if eventType == "" {
-		eventType = p.ceConfig.eventType
+		eventType = cfg.eventType
 	}
 	if eventType == "" {
 		return errors.New("queue: cloudevents type is required")
@@ -75,7 +76,7 @@ func (p *publisher) publishCloudEvents(ctx context.Context, body []byte, metadat
 
 	source := metadata["ce-source"]
 	if source == "" {
-		source = p.ceConfig.source
+		source = cfg.source
 	}
 
 	id := metadata["ce-id"]
@@ -85,17 +86,17 @@ func (p *publisher) publishCloudEvents(ctx context.Context, body []byte, metadat
 
 	contentType := metadata["content-type"]
 	if contentType == "" {
-		contentType = p.ceConfig.dataContentType
+		contentType = cfg.dataContentType
 	}
 
 	reqCtx := ctx
 	var cancel context.CancelFunc
-	if p.ceConfig.timeout > 0 {
-		reqCtx, cancel = context.WithTimeout(ctx, p.ceConfig.timeout)
+	if cfg.timeout > 0 {
+		reqCtx, cancel = context.WithTimeout(ctx, cfg.timeout)
 		defer cancel()
 	}
 
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, p.ceConfig.requestURL, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, cfg.requestURL, bytes.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("queue: cloudevents request: %w", err)
 	}
@@ -107,7 +108,7 @@ func (p *publisher) publishCloudEvents(ctx context.Context, body []byte, metadat
 	req.Header.Set("Ce-Type", eventType)
 	req.Header.Set("Content-Type", contentType)
 
-	if subject := firstNonEmpty(metadata["ce-subject"], p.ceConfig.subject); subject != "" {
+	if subject := firstNonEmpty(metadata["ce-subject"], cfg.subject); subject != "" {
 		req.Header.Set("Ce-Subject", subject)
 	}
 	if t := metadata["ce-time"]; t != "" {
@@ -155,5 +156,5 @@ func firstNonEmpty(vals ...string) string {
 }
 
 func errorsNotInit(kind string) error {
-	return fmt.Errorf("publisher is not initialized for %s", kind)
+	return fmt.Errorf("%w for %s", errPublisherNotInitialized, kind)
 }

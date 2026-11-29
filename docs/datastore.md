@@ -269,6 +269,21 @@ slice such as `[]string` is encoded untyped as an array literal, so binding
 one to a `json`/`jsonb` parameter in these modes still needs a `[]any`, a
 struct or a `driver.Valuer`.
 
+**`time.Time` parameters keep their wall clock.** Untyped, pgx encodes a
+`time.Time` as `timestamptz` text in UTC, so a non-UTC time bound to a
+`timestamp` (without time zone) or `date` parameter stored its UTC wall
+clock, while the typed modes (`cache_statement`, the typed path above, and
+Frame v2) store its own wall clock. In the `exec` and `simple_protocol`
+modes a `time.Time` (also `*time.Time`, and one returned by a
+`driver.Valuer` such as `sql.NullTime` or `gorm.DeletedAt`) is sent as text
+with its wall clock and UTC offset (`2026-11-29 01:30:00+03:00:00`). The
+server applies the offset for `timestamptz` (the same instant as before)
+and ignores it for `timestamp` and `date`, so every exec mode stores the
+same value whatever the statement's other arguments
+(`TestTimeParameters`). An uncast `SELECT $1` or a `text` parameter now
+receives that text instead of the UTC form. `pgtype.Timestamp` /
+`pgtype.Timestamptz` arguments are unchanged.
+
 Behaviour changes to note:
 - A `[]byte` bound to a `text` (or otherwise untyped, e.g. `SELECT $1`)
   parameter in these modes is now sent as its raw bytes as text, as in the

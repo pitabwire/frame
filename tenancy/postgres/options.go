@@ -32,3 +32,16 @@ func WithEnrollmentStrict(strict bool) Option {
 func (p *Provider) SetEnrollmentStrict(strict bool) {
 	p.enrollmentStrict = strict
 }
+
+// WithAllowOtherPermissivePolicies lets Install proceed when an enrolled
+// table (or one of its partitions) carries PERMISSIVE policies other than
+// Frame's. Postgres ORs permissive policies together, so any such policy
+// widens what Frame's policy admits and can void tenant isolation. By
+// default Install refuses them with ErrPermissivePolicyConflict; with this
+// option it logs each one at Error and continues. Use it only when every
+// such policy has been reviewed to admit no cross-tenant rows.
+func WithAllowOtherPermissivePolicies(allow bool) Option {
+	return func(p *Provider) {
+		p.allowOtherPermissive = allow
+	}
+}

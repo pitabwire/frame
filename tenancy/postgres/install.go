@@ -19,6 +19,12 @@ import (
 // while traffic is live; ALTER TABLE and CREATE/ALTER/DROP POLICY take
 // ACCESS EXCLUSIVE, which would queue behind every open transaction on the
 // table and stall every statement queued behind it.
+//
+// Every relation that inherits from an enrolled table (its partitions, at
+// any depth, and plain inheritance children) gets the same RLS flags and
+// policy, re-checked on every run so partitions added since are covered.
+// Install refuses other PERMISSIVE policies on any of them (see
+// ErrPermissivePolicyConflict and WithAllowOtherPermissivePolicies).
 func (p *Provider) Install(ctx context.Context, db *gorm.DB, models []tenancy.ModelInfo) error {
 	if db == nil {
 		return errors.New("tenancy/postgres: nil db")
@@ -60,31 +66,45 @@ type functionState struct {
 	Returns         string `gorm:"column:returns"`
 	SecurityDefiner bool   `gorm:"column:security_definer"`
 	Strict          bool   `gorm:"column:strict"`
+	Leakproof       bool   `gorm:"column:leakproof"`
 	NoConfig        bool   `gorm:"column:no_config"`
 }
 
 func (f sqlFunction) matches(st functionState) bool {
 	return st.Body == f.body && st.Language == f.language && st.Volatility == f.volatility &&
-		st.Returns == f.returns && !st.SecurityDefiner && !st.Strict && st.NoConfig
+		st.Returns == f.returns && !st.SecurityDefiner && !st.Strict && !st.Leakproof && st.NoConfig
+}
+
+func (f sqlFunction) installed(db *gorm.DB) (bool, error) {
+	var rows []functionState
+	if err := db.Raw(functionStateSQL, f.name, f.args).Scan(&rows).Error; err != nil {
+		return false, fmt.Errorf("read definition: %w", err)
+	}
+	return len(rows) == 1 && f.matches(rows[0]), nil
 }
 
 // installFunction replaces the function only when its installed definition
 // differs, avoiding a pg_proc rewrite (and the invalidation of every cached
-// plan that uses it) on each migrate.
+// plan that uses it) on each migrate. A replacement is serialized with
+// other installs and re-checked under the lock.
 func installFunction(db *gorm.DB, f sqlFunction) error {
-	var installed []functionState
-	if err := db.Raw(functionStateSQL, f.name, f.args).Scan(&installed).Error; err != nil {
-		return fmt.Errorf("read definition: %w", err)
+	ok, err := f.installed(db)
+	if err != nil || ok {
+		return err
 	}
-	if len(installed) == 1 && f.matches(installed[0]) {
-		return nil
-	}
-	return db.Exec(f.createSQL()).Error
+	return db.Transaction(func(tx *gorm.DB) error {
+		if lockErr := tx.Exec("SELECT pg_advisory_xact_lock(?)", installFunctionsLock).Error; lockErr != nil {
+			return lockErr
+		}
+		if ok, err = f.installed(tx); err != nil || ok {
+			return err
+		}
+		return tx.Exec(f.createSQL()).Error
+	})
 }
 
-// tableState is a table's RLS flags and Frame's policy on it.
+// tableState is a relation's RLS flags and the policies on it.
 type tableState struct {
-	RelOID           int64   `gorm:"column:rel_oid"`
 	RowSecurity      bool    `gorm:"column:row_security"`
 	ForceRowSecurity bool    `gorm:"column:force_row_security"`
 	HasPolicy        bool    `gorm:"column:has_policy"`
@@ -94,6 +114,7 @@ type tableState struct {
 	PolicyUsing      *string `gorm:"column:policy_using"`
 	PolicyCheck      *string `gorm:"column:policy_check"`
 	HasStaging       bool    `gorm:"column:has_staging"`
+	OtherPermissive  *string `gorm:"column:other_permissive"`
 }
 
 // policyExprs is a policy's USING and WITH CHECK expressions as
@@ -103,6 +124,16 @@ type policyExprs struct {
 	Check string `gorm:"column:policy_check"`
 }
 
+// inspection is a relation's state together with the wanted policy
+// expressions, both read in one transaction on one connection so they
+// render under the same search_path. want is nil when Frame's policy does
+// not exist or the wanted expressions could not be rendered.
+type inspection struct {
+	tableState
+
+	want *policyExprs
+}
+
 // policyShapeOK reports whether the policy is FOR ALL, permissive and
 // applies to PUBLIC: the attributes ALTER POLICY cannot change, plus roles.
 func (st tableState) policyShapeOK() bool {
@@ -110,40 +141,67 @@ func (st tableState) policyShapeOK() bool {
 }
 
 // policyMatches reports whether Frame's policy exists exactly as wanted.
-// want is nil when the wanted expressions could not be rendered.
-func (st tableState) policyMatches(want *policyExprs) bool {
-	return st.HasPolicy && st.policyShapeOK() && want != nil &&
-		st.PolicyUsing != nil && *st.PolicyUsing == want.Using &&
-		st.PolicyCheck != nil && *st.PolicyCheck == want.Check
+func (in inspection) policyMatches() bool {
+	return in.HasPolicy && in.policyShapeOK() && in.want != nil &&
+		in.PolicyUsing != nil && *in.PolicyUsing == in.want.Using &&
+		in.PolicyCheck != nil && *in.PolicyCheck == in.want.Check
 }
 
-// current reports whether the table needs no change at all.
-func (st tableState) current(want *policyExprs) bool {
-	return st.RowSecurity && st.ForceRowSecurity && !st.HasStaging && st.policyMatches(want)
+// current reports whether the relation needs no change at all.
+func (in inspection) current() bool {
+	return in.RowSecurity && in.ForceRowSecurity && !in.HasStaging && in.policyMatches()
 }
 
-func readTableState(db *gorm.DB, quotedTable string) (tableState, error) {
+func readTableState(db *gorm.DB, rel string) (tableState, error) {
 	var rows []tableState
-	if err := db.Raw(tableStateSQL, quotedTable).Scan(&rows).Error; err != nil {
+	if err := db.Raw(tableStateSQL, rel).Scan(&rows).Error; err != nil {
 		return tableState{}, fmt.Errorf("read RLS state: %w", err)
 	}
 	if len(rows) != 1 {
-		return tableState{}, fmt.Errorf("table %s not found", quotedTable)
+		return tableState{}, fmt.Errorf("table %s not found", rel)
 	}
 	return rows[0], nil
 }
 
-// errProbeRollback ends the probe transaction; it is never returned.
+// inspect reads the relation's state and, when Frame's policy exists,
+// renders the wanted expressions, on tx. A rendering failure is confined to
+// a savepoint and leaves want nil: the policy is then replaced, which is
+// correct but takes the lock.
+func inspect(ctx context.Context, tx *gorm.DB, rel, expr string) (inspection, error) {
+	st, err := readTableState(tx, rel)
+	if err != nil {
+		return inspection{}, err
+	}
+	in := inspection{tableState: st}
+	if !st.HasPolicy {
+		return in, nil
+	}
+	in.want, err = wantedPolicyExprs(tx, rel, expr)
+	if err != nil {
+		util.Log(ctx).WithError(err).WithField("table", rel).
+			Warn("tenancy install: could not render the wanted policy (the role needs TEMP); replacing it")
+	}
+	return in, nil
+}
+
+// ErrPermissivePolicyConflict reports PERMISSIVE policies other than
+// Frame's on an enrolled table or one of its partitions. Postgres ORs
+// permissive policies, so any of them can admit other tenants' rows. See
+// WithAllowOtherPermissivePolicies.
+var ErrPermissivePolicyConflict = errors.New(
+	"tenancy/postgres: other permissive policies would void tenant isolation")
+
+// errProbeRollback ends the probe savepoint; it is never returned.
 var errProbeRollback = errors.New("tenancy/postgres: probe rollback")
 
 // wantedPolicyExprs renders the wanted policy on a temporary copy of the
-// table's columns, so the result compares exactly with pg_get_expr of the
-// installed policy (see createProbeTable). It takes ACCESS SHARE on the
-// table only, which conflicts with no reader or writer.
-func wantedPolicyExprs(db *gorm.DB, quotedTable, expr string) (*policyExprs, error) {
+// relation's columns, so the result compares exactly with pg_get_expr of
+// the installed policy (see createProbeTable). It takes ACCESS SHARE on the
+// relation only, which conflicts with no reader or writer.
+func wantedPolicyExprs(db *gorm.DB, rel, expr string) (*policyExprs, error) {
 	var rendered []policyExprs
 	err := db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Exec(fmt.Sprintf(createProbeTable, quotedTable)).Error; err != nil {
+		if err := tx.Exec(fmt.Sprintf(createProbeTable, rel)).Error; err != nil {
 			return err
 		}
 		probe := "pg_temp." + policyProbeTable
@@ -169,6 +227,11 @@ func wantedPolicyExprs(db *gorm.DB, quotedTable, expr string) (*policyExprs, err
 	return &rendered[0], nil
 }
 
+type inheritor struct {
+	Name      string `gorm:"column:name"`
+	Securable bool   `gorm:"column:securable"`
+}
+
 func (p *Provider) applyTenancyPolicy(ctx context.Context, db *gorm.DB, m tenancy.ModelInfo) error {
 	quote := func(s string) string {
 		if p.adapter != nil {
@@ -179,64 +242,106 @@ func (p *Provider) applyTenancyPolicy(ctx context.Context, db *gorm.DB, m tenanc
 	quoted := quote(m.Table)
 	expr := fmt.Sprintf(policyExpr, quote(m.TenantColumn), quote(m.PartitionColumn))
 
-	st, err := readTableState(db, quoted)
-	if err != nil {
-		return err
+	var inheritors []inheritor
+	if err := db.Raw(inheritorsSQL, quoted, quoted).Scan(&inheritors).Error; err != nil {
+		return fmt.Errorf("list partitions: %w", err)
 	}
-	var want *policyExprs
-	if st.HasPolicy {
-		want, err = wantedPolicyExprs(db, quoted, expr)
-		if err != nil {
-			// Without the rendered expressions the policy cannot be
-			// compared, so it is replaced: correct, but it takes the lock.
-			util.Log(ctx).WithError(err).WithField("table", m.Table).
-				Warn("tenancy install: could not render the wanted policy; replacing it")
+	rels := []string{quoted}
+	for _, in := range inheritors {
+		if !in.Securable {
+			util.Log(ctx).WithField("table", m.Table).WithField("partition", in.Name).
+				Error("tenancy install: partition cannot carry row-level security; queries on it are not isolated")
+			continue
+		}
+		rels = append(rels, in.Name)
+	}
+	for _, rel := range rels {
+		if err := p.applyToRelation(ctx, db, rel, expr); err != nil {
+			if rel == quoted {
+				return err
+			}
+			return fmt.Errorf("partition %s: %w", rel, err)
 		}
 	}
-	if st.current(want) {
+	return nil
+}
+
+// applyToRelation brings one relation to the wanted state. The check runs
+// without any conflicting lock; only a relation that differs is changed.
+func (p *Provider) applyToRelation(ctx context.Context, db *gorm.DB, rel, expr string) error {
+	var in inspection
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		var err error
+		in, err = inspect(ctx, tx, rel, expr)
+		return err
+	}); err != nil {
+		return err
+	}
+	if err := p.checkOtherPermissive(ctx, rel, in.tableState); err != nil {
+		return err
+	}
+	if in.current() {
 		return nil
 	}
 	return db.Transaction(func(tx *gorm.DB) error {
-		return reconcileTable(tx, quoted, expr, want)
+		return p.reconcile(ctx, tx, rel, expr)
 	})
 }
 
-// reconcileTable brings the table to the wanted state under ACCESS
-// EXCLUSIVE, taken first so concurrent installs serialize and the state
-// read under it is final. The policy is changed in place (ALTER POLICY) or,
-// when an attribute ALTER POLICY cannot change differs, the replacement is
-// created under a staging name before the old policy is dropped. Either
-// way the transaction commits the new policy atomically: no session ever
-// sees the table without it.
-func reconcileTable(tx *gorm.DB, quoted, expr string, want *policyExprs) error {
-	if err := tx.Exec(fmt.Sprintf(lockTable, quoted)).Error; err != nil {
+// checkOtherPermissive fails closed on permissive policies other than
+// Frame's, unless WithAllowOtherPermissivePolicies opted out.
+func (p *Provider) checkOtherPermissive(ctx context.Context, rel string, st tableState) error {
+	if st.OtherPermissive == nil {
+		return nil
+	}
+	if !p.allowOtherPermissive {
+		return fmt.Errorf("%w: %s has %s", ErrPermissivePolicyConflict, rel, *st.OtherPermissive)
+	}
+	util.Log(ctx).WithField("table", rel).WithField("policies", *st.OtherPermissive).
+		Error("tenancy install: other permissive policies are OR'd with the tenancy policy " +
+			"and may void tenant isolation (allowed by WithAllowOtherPermissivePolicies)")
+	return nil
+}
+
+// reconcile brings the relation to the wanted state under ACCESS EXCLUSIVE
+// on that relation only, taken first so concurrent installs serialize and
+// the state read under it is final. The policy is changed in place (ALTER
+// POLICY) or, when an attribute ALTER POLICY cannot change differs, the
+// replacement is created under a staging name before the old policy is
+// dropped. Either way the transaction commits the new policy atomically:
+// no session ever sees the relation without it.
+func (p *Provider) reconcile(ctx context.Context, tx *gorm.DB, rel, expr string) error {
+	if err := tx.Exec(fmt.Sprintf(lockTable, rel)).Error; err != nil {
 		return err
 	}
-	st, err := readTableState(tx, quoted)
+	in, err := inspect(ctx, tx, rel, expr)
 	if err != nil {
 		return err
 	}
+	if err = p.checkOtherPermissive(ctx, rel, in.tableState); err != nil {
+		return err
+	}
 	var stmts []string
-	if !st.RowSecurity {
-		stmts = append(stmts, fmt.Sprintf(alterEnableRLS, quoted))
+	if !in.RowSecurity {
+		stmts = append(stmts, fmt.Sprintf(alterEnableRLS, rel))
 	}
-	if !st.ForceRowSecurity {
-		stmts = append(stmts, fmt.Sprintf(alterForceRLS, quoted))
+	if !in.ForceRowSecurity {
+		stmts = append(stmts, fmt.Sprintf(alterForceRLS, rel))
 	}
-	if st.HasStaging {
-		stmts = append(stmts, fmt.Sprintf("DROP POLICY %s ON %s", tenancyPolicyStaging, quoted))
+	if in.HasStaging {
+		stmts = append(stmts, fmt.Sprintf("DROP POLICY %s ON %s", tenancyPolicyStaging, rel))
 	}
 	switch {
-	case !st.HasPolicy:
-		stmts = append(stmts, fmt.Sprintf(createPolicy, tenancyPolicyName, quoted, expr, expr))
-	case st.policyMatches(want):
-	case st.PolicyCmd == "*" && st.PolicyPermissive:
-		stmts = append(stmts, fmt.Sprintf(alterPolicy, quoted, expr, expr))
+	case !in.HasPolicy:
+		stmts = append(stmts, fmt.Sprintf(createPolicy, tenancyPolicyName, rel, expr, expr))
+	case in.policyMatches():
+	case in.PolicyCmd == "*" && in.PolicyPermissive:
+		stmts = append(stmts, fmt.Sprintf(alterPolicy, rel, expr, expr))
 	default:
 		stmts = append(stmts,
-			fmt.Sprintf(createPolicy, tenancyPolicyStaging, quoted, expr, expr),
-			fmt.Sprintf(dropPolicy, quoted),
-			fmt.Sprintf(renamePolicy, quoted),
+			fmt.Sprintf(createPolicy, tenancyPolicyStaging, rel, expr, expr),
+			fmt.Sprintf(dropPolicy, rel),
+			fmt.Sprintf(renamePolicy, rel),
 		)
 	}
 	for _, sql := range stmts {

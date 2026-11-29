@@ -25,6 +25,9 @@ import (
 
 const responseDrainLimit = 1 << defaultMaxBodyMiB
 
+// errPublisherNotInitialized is returned by Publish before Init and after Stop.
+var errPublisherNotInitialized = errors.New("publisher is not initialized")
+
 type publisher struct {
 	reference string
 	url       string
@@ -97,7 +100,7 @@ func (p *publisher) Publish(ctx context.Context, payload any, headers ...map[str
 func (p *publisher) publishGoCloud(ctx context.Context, message []byte, metadata map[string]string) error {
 	topic := p.topic.Load()
 	if topic == nil {
-		return errors.New("publisher is not initialized")
+		return errPublisherNotInitialized
 	}
 	return topic.Send(ctx, &pubsub.Message{
 		Body:     message,
@@ -211,6 +214,8 @@ func (p *publisher) Stop(ctx context.Context) error {
 	defer p.lifecycleMu.Unlock()
 
 	p.isInit.Store(false)
+	p.ceConfig.Store(nil)
+	p.ctTarget.Store(nil)
 
 	// Swap detaches the topic atomically, so concurrent Stop calls shut it
 	// down exactly once and in-flight Publish calls holding the old pointer

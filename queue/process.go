@@ -2,6 +2,7 @@ package queue
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -80,7 +81,9 @@ func (s *subscriber) processDelivery(ctx context.Context, metadata map[string]st
 }
 
 // processReceivedMessage is the pull-path entry: submit job, Ack/Nack inside.
-func (s *subscriber) processReceivedMessage(ctx context.Context, msg *pubsub.Message) error {
+// The job runs on ctx; stop (the listener being stopped) only abandons a
+// submission still waiting on a full pool.
+func (s *subscriber) processReceivedMessage(ctx context.Context, stop <-chan struct{}, msg *pubsub.Message) error {
 	job := workerpool.NewJob[any](func(jobCtx context.Context, _ workerpool.JobResultPipe[any]) error {
 		var err error
 		start := time.Now()
@@ -96,10 +99,10 @@ func (s *subscriber) processReceivedMessage(ctx context.Context, msg *pubsub.Mes
 		return nil
 	})
 
-	submitErr := s.submitWithBackPressure(ctx, job)
+	submitErr := s.submitWithBackPressure(ctx, stop, job)
 	if submitErr != nil {
 		msg.Nack()
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || errors.Is(submitErr, errListenerStopped) {
 			// Shutting down while the pool was full: hand the message back and let the
 			// listener exit through its own context check.
 			s.metrics.closeMessage(time.Now(), submitErr)
@@ -117,6 +120,9 @@ func (s *subscriber) processReceivedMessage(ctx context.Context, msg *pubsub.Mes
 	return nil
 }
 
+// errListenerStopped reports a submission abandoned because Stop ended the listener.
+var errListenerStopped = errors.New("queue: listener stopped")
+
 const (
 	submitBackoffInitial = 5 * time.Millisecond
 	submitBackoffMax     = 250 * time.Millisecond
@@ -132,8 +138,13 @@ const (
 // dead-letter queue without ever being processed. A message held past its ack deadline
 // (GCP Pub/Sub's default is 10s, a JetStream consumer's ack_wait 30s) may be redelivered
 // meanwhile, which at-least-once handlers already tolerate. Returns ctx's error on
-// shutdown, or any submit error other than a full pool.
-func (s *subscriber) submitWithBackPressure(ctx context.Context, job workerpool.Job[any]) error {
+// shutdown, errListenerStopped once stop is closed, or any submit error other than a
+// full pool. A nil stop never fires.
+func (s *subscriber) submitWithBackPressure(
+	ctx context.Context,
+	stop <-chan struct{},
+	job workerpool.Job[any],
+) error {
 	err := workerpool.SubmitJob[any](ctx, s.workManager, job)
 	if !workerpool.IsPoolOverload(err) {
 		return err
@@ -146,6 +157,8 @@ func (s *subscriber) submitWithBackPressure(ctx context.Context, job workerpool.
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-stop:
+			return errListenerStopped
 		case <-timer.C:
 		}
 
@@ -189,7 +202,7 @@ func (s *subscriber) processDeliverySync(ctx context.Context, metadata map[strin
 	) // retries explicitly 0 — one HTTP request must not multi-execute
 
 	// Wait for capacity like the pull path; the request's context bounds the wait.
-	if submitErr := s.submitWithBackPressure(ctx, job); submitErr != nil {
+	if submitErr := s.submitWithBackPressure(ctx, nil, job); submitErr != nil {
 		s.metrics.closeMessage(time.Now(), submitErr)
 		return submitErr
 	}

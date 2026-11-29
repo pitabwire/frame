@@ -24,6 +24,7 @@ const (
 	subscriberReceiveErrorBackoffBaseDelay          = 100 * time.Millisecond
 	subscriberReceiveErrorBackoffMaxDelay           = 30 * time.Second
 	subscriberReceiveErrorBackoffMaxConsecutiveErrs = 10
+	subscriberShutdownTimeout                       = time.Second
 )
 
 type subscriber struct {
@@ -40,9 +41,14 @@ type subscriber struct {
 	// Secure Profile sets false so queue metadata cannot disable RLS.
 	honorInternalSkip bool
 
-	// lifecycleMu serialises Init and Stop so concurrent Init calls cannot
-	// start duplicate listeners and Stop cannot interleave with Init.
+	// lifecycleMu serialises Init, Stop and the listener's recreate and exit
+	// paths, and guards the listener fields below.
 	lifecycleMu sync.Mutex
+	// listenGen identifies the current listener. Stop and Init bump it, so a
+	// listener from an earlier generation never touches the subscription.
+	listenGen    uint64
+	listenCancel context.CancelFunc
+	listenDone   chan struct{}
 
 	// mu guards subscription lifecycle transitions (create/recreate/shutdown).
 	// Holding it serialises Stop() against listen()'s context-cancel path and
@@ -211,10 +217,68 @@ func (s *subscriber) Init(ctx context.Context) error {
 	}
 
 	if len(s.handlers) > 0 {
-		go s.listen(ctx)
+		s.startListenerLocked(ctx)
 	}
 
 	s.isInit.Store(true)
+	return nil
+}
+
+// startListenerLocked replaces any running listener with a new one. The new
+// listener's loop is bound to a child of ctx that Stop cancels; message
+// handlers still run on ctx so Stop does not abort in-flight work.
+func (s *subscriber) startListenerLocked(ctx context.Context) {
+	s.cancelListenerLocked()
+
+	lctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	gen := s.listenGen
+	s.listenCancel = cancel
+	s.listenDone = done
+
+	go func() {
+		defer close(done)
+		s.listen(ctx, lctx, gen)
+	}()
+}
+
+// cancelListenerLocked invalidates the current listener generation, cancels
+// its loop and returns a channel closed once it has exited (nil if none).
+func (s *subscriber) cancelListenerLocked() <-chan struct{} {
+	s.listenGen++
+	cancel, done := s.listenCancel, s.listenDone
+	s.listenCancel, s.listenDone = nil, nil
+	if cancel != nil {
+		cancel()
+	}
+	return done
+}
+
+// shutdownContext bounds subscription shutdown, falling back to a fresh
+// context when ctx is already done so Shutdown still gets to run.
+func shutdownContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx.Err() != nil {
+		ctx = context.Background()
+	}
+	return context.WithTimeout(ctx, subscriberShutdownTimeout)
+}
+
+// shutdownSubscriptionLocked marks the subscriber stopped and shuts its
+// subscription down exactly once.
+func (s *subscriber) shutdownSubscriptionLocked(ctx context.Context) error {
+	s.isInit.Store(false)
+
+	s.mu.Lock()
+	sub := s.subscription
+	s.subscription = nil
+	s.mu.Unlock()
+
+	if sub == nil {
+		return nil
+	}
+	if err := sub.Shutdown(ctx); err != nil && !isSubscriptionAlreadyShutdownErr(err) {
+		return err
+	}
 	return nil
 }
 
@@ -222,15 +286,26 @@ func parseURLQuiet(raw string) (*url.URL, error) {
 	return url.Parse(raw)
 }
 
-func (s *subscriber) recreateSubscription(ctx context.Context) {
+// recreateSubscription replaces a failing subscription on behalf of listener
+// generation gen. It does nothing once Stop or a re-Init has superseded gen.
+func (s *subscriber) recreateSubscription(ctx context.Context, gen uint64) {
 	log := util.Log(ctx).WithField("subscriber", s.reference)
 
-	if !s.isInit.Load() {
-		log.Error("only initialised subscriptions can be recreated")
-		return
+	if err := s.recreateSubscriptionFor(ctx, gen); err != nil {
+		log.WithError(err).Error("could not recreate subscription, stopping listener")
+		s.SendStopError(ctx, err)
+	}
+}
+
+func (s *subscriber) recreateSubscriptionFor(ctx context.Context, gen uint64) error {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+
+	if gen != s.listenGen || !s.isInit.Load() {
+		return nil
 	}
 
-	log.Warn("recreating subscription")
+	util.Log(ctx).WithField("subscriber", s.reference).Warn("recreating subscription")
 
 	s.mu.Lock()
 	sub := s.subscription
@@ -239,28 +314,28 @@ func (s *subscriber) recreateSubscription(ctx context.Context) {
 
 	if sub != nil {
 		if err := sub.Shutdown(ctx); err != nil && !isSubscriptionAlreadyShutdownErr(err) {
-			log.WithError(err).Error("could not recreate subscription, stopping listener")
-			s.workManager.StopError(ctx, err)
+			return err
 		}
 	}
+	return s.createSubscription(ctx)
+}
 
-	if err := s.createSubscription(ctx); err != nil {
-		log.WithError(err).Error("could not recreate subscription, stopping listener")
-		s.workManager.StopError(ctx, err)
-		return
-	}
+// stopFromListener runs when listener generation gen exits because its parent
+// context ended. It shuts the subscription down unless Stop or a re-Init has
+// already taken over.
+func (s *subscriber) stopFromListener(ctx context.Context, gen uint64) error {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
 
-	// If Stop() ran while we were recreating, drop the new subscription so we
-	// don't leak it past the shutdown boundary.
-	if !s.isInit.Load() {
-		s.mu.Lock()
-		orphan := s.subscription
-		s.subscription = nil
-		s.mu.Unlock()
-		if orphan != nil {
-			_ = orphan.Shutdown(ctx)
-		}
+	if gen != s.listenGen {
+		return nil
 	}
+	// This goroutine is the listener, so do not wait for it to exit.
+	_ = s.cancelListenerLocked()
+
+	sctx, cancel := shutdownContext(ctx)
+	defer cancel()
+	return s.shutdownSubscriptionLocked(sctx)
 }
 
 func (s *subscriber) Initiated() bool {
@@ -279,44 +354,26 @@ func (s *subscriber) IsIdle() bool {
 	return s.metrics.IsIdle(s.loadState())
 }
 
+// Stop ends the listener, shuts the subscription down and waits (bounded by
+// the shutdown timeout) for the listener goroutine to exit.
 func (s *subscriber) Stop(ctx context.Context) error {
-	// TODO: incooporate trace information in shutdown context
-	var sctx context.Context
-	var cancelFunc context.CancelFunc
-
-	select {
-	case <-ctx.Done():
-		sctx = context.Background()
-	default:
-		sctx = ctx
-	}
-
-	sctx, cancelFunc = context.WithTimeout(sctx, time.Second*1)
-	defer cancelFunc()
+	sctx, cancel := shutdownContext(ctx)
+	defer cancel()
 
 	s.lifecycleMu.Lock()
-	defer s.lifecycleMu.Unlock()
+	done := s.cancelListenerLocked()
+	err := s.shutdownSubscriptionLocked(sctx)
+	s.lifecycleMu.Unlock()
 
-	s.isInit.Store(false)
-
-	// Detach the subscription under lock so concurrent Stop() / listen() callers
-	// each get either the live pointer (exactly once) or nil.
-	s.mu.Lock()
-	sub := s.subscription
-	s.subscription = nil
-	s.mu.Unlock()
-
-	if sub == nil {
-		return nil
-	}
-
-	if err := sub.Shutdown(sctx); err != nil {
-		if isSubscriptionAlreadyShutdownErr(err) {
-			return nil
+	// Wait outside the lock: an exiting listener may still take it briefly,
+	// see that its generation is stale and return.
+	if done != nil {
+		select {
+		case <-done:
+		case <-sctx.Done():
 		}
-		return err
 	}
-	return nil
+	return err
 }
 
 func (s *subscriber) As(i any) bool {
@@ -333,7 +390,10 @@ func detachedTraceContext(ctx context.Context) context.Context {
 	return trace.ContextWithSpanContext(ctx, trace.SpanContext{})
 }
 
-func (s *subscriber) listen(ctx context.Context) {
+// listen pulls messages until lctx ends. lctx is cancelled by Stop or a
+// re-Init (generation superseded) or when the parent ctx ends; jobs are
+// submitted on ctx so in-flight handlers are not cancelled by Stop.
+func (s *subscriber) listen(ctx, lctx context.Context, gen uint64) {
 	logger := util.Log(ctx).
 		WithField("name", s.reference).
 		WithField("function", "subscription").
@@ -342,20 +402,19 @@ func (s *subscriber) listen(ctx context.Context) {
 
 	var consecutiveReceiveErrors int
 	for {
-		if ctx.Err() != nil {
-			err := s.Stop(ctx)
-			if err != nil {
+		if lctx.Err() != nil {
+			if err := s.stopFromListener(ctx, gen); err != nil {
 				logger.WithError(err).Error("could not stop subscription")
 				return
 			}
-			logger.Debug("exiting due to canceled context")
+			logger.Debug("listener exiting")
 			return
 		}
 
-		msg, err := s.Receive(detachedTraceContext(ctx))
+		msg, err := s.Receive(detachedTraceContext(lctx))
 		if err != nil {
-			if ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
-				// Context cancelled or deadline exceeded, loop again to check ctx.Done()
+			if lctx.Err() != nil {
+				// Stopped or cancelled; loop again to exit through the check above.
 				continue
 			}
 
@@ -366,11 +425,17 @@ func (s *subscriber) listen(ctx context.Context) {
 			}
 			logger.WithError(err).Error("could not pull message")
 
-			// Recreate subscription
-			s.recreateSubscription(ctx)
+			s.recreateSubscription(ctx, gen)
 
 			delay := subscriberReceiveErrorBackoffDelay(consecutiveReceiveErrors)
-			waitForDelay(ctx, delay)
+			waitForDelay(lctx, delay)
+			continue
+		}
+
+		if lctx.Err() != nil {
+			// Received just as the listener was stopped: hand it back.
+			msg.Nack()
+			s.metrics.closeMessage(time.Now(), lctx.Err())
 			continue
 		}
 
@@ -379,7 +444,7 @@ func (s *subscriber) listen(ctx context.Context) {
 		// Process the received message. Errors from processing (like job submission failure)
 		// will be logged by processReceivedMessage. If it's a critical submission error,
 		// it will be returned and will stop the whole application.
-		if procErr := s.processReceivedMessage(ctx, msg); procErr != nil {
+		if procErr := s.processReceivedMessage(ctx, lctx.Done(), msg); procErr != nil {
 			// processReceivedMessage already logs details. This error is for critical failures.
 			logger.WithError(procErr).Error("critical error processing message, stopping listener")
 			s.SendStopError(ctx, procErr) // procErr

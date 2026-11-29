@@ -156,5 +156,5 @@ func firstNonEmpty(vals ...string) string {
 }
 
 func errorsNotInit(kind string) error {
-	return fmt.Errorf("publisher is not initialized for %s", kind)
+	return fmt.Errorf("%w for %s", errPublisherNotInitialized, kind)
 }

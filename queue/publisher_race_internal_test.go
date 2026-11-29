@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"gocloud.dev/pubsub"
 	"gocloud.dev/pubsub/mempubsub"
+	"golang.org/x/oauth2"
 )
 
 // newShutdownPathPublisher returns a gocloud publisher on a non-mem URL whose
@@ -138,7 +139,7 @@ func TestPublisherStopConcurrentThenPublish(t *testing.T) {
 
 	require.False(t, p.Initiated())
 	err := p.Publish(ctx, []byte("after stop"))
-	require.EqualError(t, err, "publisher is not initialized")
+	require.ErrorIs(t, err, errPublisherNotInitialized)
 
 	var topic *string
 	require.False(t, p.As(&topic))
@@ -155,12 +156,39 @@ func TestPublisherConcurrentInit(t *testing.T) {
 	ctx := context.Background()
 	p := newShutdownPathPublisher("race-init")
 
-	var wg sync.WaitGroup
-	for range 8 {
-		wg.Go(func() { require.NoError(t, p.Init(ctx)) })
-	}
-	wg.Wait()
+	runConcurrently(t, 1, concurrentOp{name: "init", workers: 8, fn: func() error { return p.Init(ctx) }})
 
 	require.NoError(t, p.Publish(ctx, []byte("ok")))
 	require.NoError(t, p.Stop(ctx))
+}
+
+// After Stop, HTTP publishers must drop their config and fail with the same
+// not-initialised error as gocloud publishers, then work again after re-Init.
+func TestPublisherStopClearsHTTPConfig(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+
+	ce := newPublisher("stop-ce", "ce+"+srv.URL+"/sink?type=com.example.stop&source=//stop")
+	ce.httpClient = srv.Client()
+
+	ct := newPublisher("stop-ct", "cloudtasks:///projects/p/locations/l/queues/q?url="+srv.URL+"/task")
+	ct.httpClient = srv.Client()
+	ct.tokenSource = oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "test"})
+
+	for _, p := range []*publisher{ce, ct} {
+		t.Run(p.Ref(), func(t *testing.T) {
+			require.NoError(t, p.Init(ctx))
+			require.NoError(t, p.Stop(ctx))
+
+			require.Nil(t, p.ceConfig.Load())
+			require.Nil(t, p.ctTarget.Load())
+			require.ErrorIs(t, p.Publish(ctx, []byte("after stop")), errPublisherNotInitialized)
+
+			require.NoError(t, p.Init(ctx))
+			require.False(t, p.ceConfig.Load() == nil && p.ctTarget.Load() == nil)
+		})
+	}
 }

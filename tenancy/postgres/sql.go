@@ -18,11 +18,18 @@ const tenancyStampExpr = "(extract(epoch from transaction_timestamp()))::text"
 // connection, the rest of a procedure body after a COMMIT) never carry it.
 // A plain SQL STABLE function, so the policy evaluates it once per query in
 // an InitPlan.
-const appTenancyBoundFn = `
-CREATE OR REPLACE FUNCTION app_tenancy_bound() RETURNS boolean AS $$
+//
+//nolint:gochecknoglobals // immutable value
+var appTenancyBoundFn = sqlFunction{
+	name:       "app_tenancy_bound",
+	args:       "",
+	returns:    "boolean",
+	language:   "sql",
+	volatility: "s",
+	body: `
   SELECT current_setting('app.tenancy_tx', true) IS NOT DISTINCT FROM ` + tenancyStampExpr + `
-$$ LANGUAGE sql STABLE;
-`
+`,
+}
 
 // appTenancyMatchesFn is kept for compatibility with custom policies that
 // call it; Frame's own policy inlines the same rules (policyExpr). It is
@@ -37,11 +44,15 @@ $$ LANGUAGE sql STABLE;
 //     comma-separated list (empty partition list = the whole tenant).
 //
 // It runs once per row; prefer policyExpr in new policies.
-const appTenancyMatchesFn = `
-CREATE OR REPLACE FUNCTION app_tenancy_matches(
-    row_tenant_id text,
-    row_partition_id text
-) RETURNS boolean AS $$
+//
+//nolint:gochecknoglobals // immutable value
+var appTenancyMatchesFn = sqlFunction{
+	name:       "app_tenancy_matches",
+	args:       "row_tenant_id text, row_partition_id text",
+	returns:    "boolean",
+	language:   "plpgsql",
+	volatility: "s",
+	body: `
 BEGIN
     IF NOT app_tenancy_bound() THEN
         RETURN false;
@@ -56,8 +67,8 @@ BEGIN
         OR row_partition_id = ANY(string_to_array(current_setting('app.partition_id', true), ','))
     );
 END;
-$$ LANGUAGE plpgsql STABLE;
-`
+`,
+}
 
 // policyExpr is the policy's USING and WITH CHECK expression, with the same
 // rules as app_tenancy_matches. Every setting is read in a scalar subquery,
@@ -71,13 +82,74 @@ const policyExpr = "(SELECT app_tenancy_bound()) AND (" +
 	"(SELECT coalesce(current_setting('app.partition_id', true), '') = '') OR " +
 	"%[2]s = ANY ((SELECT string_to_array(current_setting('app.partition_id', true), ','))::text[]))))"
 
-// alterEnableRLS, alterForceRLS, dropPolicy, createPolicy are the per-
-// table statements applied by Install. Quoting is performed by the
-// caller (via the dialect adapter's QuoteIdentifier) — these strings
-// receive pre-quoted table and column names.
+// tenancyPolicyName is the name of the policy Install owns on every enrolled
+// table; tenancyPolicyStaging is the name a replacement is created under
+// before it takes over (see replacePolicy).
 const (
+	tenancyPolicyName    = "app_tenancy_isolation"
+	tenancyPolicyStaging = "app_tenancy_isolation_next"
+)
+
+// Per-table DDL applied by Install, only for the parts that differ from the
+// wanted state. Each takes an ACCESS EXCLUSIVE lock on the table. Quoting
+// is performed by the caller (via the dialect adapter's QuoteIdentifier):
+// these strings receive pre-quoted table names and policy expressions.
+const (
+	lockTable      = "LOCK TABLE %s IN ACCESS EXCLUSIVE MODE"
 	alterEnableRLS = "ALTER TABLE %s ENABLE ROW LEVEL SECURITY"
 	alterForceRLS  = "ALTER TABLE %s FORCE ROW LEVEL SECURITY"
-	dropPolicy     = "DROP POLICY IF EXISTS app_tenancy_isolation ON %s"
-	createPolicy   = "CREATE POLICY app_tenancy_isolation ON %s FOR ALL USING (%s) WITH CHECK (%s)"
+	createPolicy   = "CREATE POLICY %s ON %s AS PERMISSIVE FOR ALL TO PUBLIC USING (%s) WITH CHECK (%s)"
+	alterPolicy    = "ALTER POLICY " + tenancyPolicyName + " ON %s TO PUBLIC USING (%s) WITH CHECK (%s)"
+	dropPolicy     = "DROP POLICY " + tenancyPolicyName + " ON %s"
+	renamePolicy   = "ALTER POLICY " + tenancyPolicyStaging + " ON %s RENAME TO " + tenancyPolicyName
 )
+
+// tableStateSQL reads a table's RLS flags and Frame's policy on it, as
+// pg_get_expr renders the policy expressions. It reads the catalog only and
+// takes no table lock. The parameter is the quoted table name.
+const tableStateSQL = `
+SELECT c.oid::bigint AS rel_oid,
+       c.relrowsecurity AS row_security,
+       c.relforcerowsecurity AS force_row_security,
+       p.oid IS NOT NULL AS has_policy,
+       coalesce(p.polcmd::text, '') AS policy_cmd,
+       coalesce(p.polpermissive, false) AS policy_permissive,
+       coalesce(p.polroles = '{0}'::oid[], false) AS policy_public,
+       pg_get_expr(p.polqual, p.polrelid) AS policy_using,
+       pg_get_expr(p.polwithcheck, p.polrelid) AS policy_check,
+       EXISTS (SELECT 1 FROM pg_policy s
+               WHERE s.polrelid = c.oid AND s.polname = '` + tenancyPolicyStaging + `') AS has_staging
+FROM pg_class c
+LEFT JOIN pg_policy p ON p.polrelid = c.oid AND p.polname = '` + tenancyPolicyName + `'
+WHERE c.oid = to_regclass(?)`
+
+// The wanted policy expressions are rendered by creating the policy on a
+// transaction-scoped temporary copy of the table's columns (LIKE takes only
+// ACCESS SHARE on the source) and reading them back with pg_get_expr, so
+// they compare exactly with the expressions of the real policy whatever
+// the column types and casts. The transaction is always rolled back.
+const (
+	policyProbeTable = "frame_tenancy_policy_probe"
+	createProbeTable = "CREATE TEMP TABLE " + policyProbeTable + " (LIKE %s) ON COMMIT DROP"
+	dropProbeTable   = "DROP TABLE pg_temp." + policyProbeTable
+	probeExprSQL     = `SELECT pg_get_expr(polqual, polrelid) AS policy_using,
+       pg_get_expr(polwithcheck, polrelid) AS policy_check
+FROM pg_policy WHERE polrelid = 'pg_temp.` + policyProbeTable + `'::regclass`
+)
+
+// functionStateSQL reads the installed definition of a helper function in
+// the schema CREATE FUNCTION would put it in. The parameters are its name and
+// its identity arguments as pg_get_function_identity_arguments renders them.
+const functionStateSQL = `
+SELECT p.prosrc AS body,
+       l.lanname AS language,
+       p.provolatile::text AS volatility,
+       pg_get_function_result(p.oid) AS returns,
+       p.prosecdef AS security_definer,
+       p.proisstrict AS strict,
+       p.proconfig IS NULL AS no_config
+FROM pg_proc p
+JOIN pg_language l ON l.oid = p.prolang
+WHERE p.proname = ?
+  AND p.pronamespace = (SELECT oid FROM pg_namespace WHERE nspname = current_schema())
+  AND pg_get_function_identity_arguments(p.oid) = ?`

@@ -201,8 +201,15 @@ evaluates **once per query** (an `InitPlan`, re-evaluated on each execution
 of a cached plan). Only the tenant and partition column comparisons run
 per row, so the policy costs scans no more than a plain `WHERE`.
 `TestPolicyEvaluatesBindingOncePerQuery` checks the plan shape. Install
-replaces existing policies, including ones from earlier Frame versions,
-atomically per table, and is idempotent. `app_tenancy_matches(tenant,
+is idempotent and lock-minimal, because every deploy runs it while traffic
+is live. It reads `pg_class` (`relrowsecurity`, `relforcerowsecurity`),
+`pg_policy` and `pg_proc` first and changes only what differs: on an
+installed database a re-run issues no DDL and takes no lock that conflicts
+with readers or writers. A policy that differs, including one from an
+earlier Frame version, is changed with `ALTER POLICY`, or created under a
+staging name before the old one is dropped, in one transaction, so no
+session ever sees the table without the policy. That change takes ACCESS
+EXCLUSIVE on the table, as any policy DDL does. `app_tenancy_matches(tenant,
 partition)` is still installed for custom policies that call it. It applies
 the same rules, stamp included, but runs once per row.
 

@@ -90,56 +90,6 @@ func (p *Provider) setAllowGlobalServices(names ...string) {
 // EnrollmentStrict reports whether strict enrollment is enabled.
 func (p *Provider) EnrollmentStrict() bool { return p.enrollmentStrict }
 
-// Install implements tenancy.Provider.
-func (p *Provider) Install(_ context.Context, db *gorm.DB, models []tenancy.ModelInfo) error {
-	if db == nil {
-		return errors.New("tenancy/postgres: nil db")
-	}
-	if err := db.Exec(appTenancyBoundFn).Error; err != nil {
-		return fmt.Errorf("install app_tenancy_bound: %w", err)
-	}
-	if err := db.Exec(appTenancyMatchesFn).Error; err != nil {
-		return fmt.Errorf("install app_tenancy_matches: %w", err)
-	}
-	for _, m := range models {
-		if applyErr := p.applyTenancyPolicy(db, m); applyErr != nil {
-			return fmt.Errorf("enable RLS on %s: %w", m.Table, applyErr)
-		}
-	}
-	return nil
-}
-
-func (p *Provider) applyTenancyPolicy(db *gorm.DB, m tenancy.ModelInfo) error {
-	quote := func(s string) string {
-		if p.adapter != nil {
-			return p.adapter.QuoteIdentifier(s)
-		}
-		return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
-	}
-	quoted := quote(m.Table)
-	tenantCol := quote(m.TenantColumn)
-	partitionCol := quote(m.PartitionColumn)
-
-	expr := fmt.Sprintf(policyExpr, tenantCol, partitionCol)
-	stmts := []string{
-		fmt.Sprintf(alterEnableRLS, quoted),
-		fmt.Sprintf(alterForceRLS, quoted),
-		fmt.Sprintf(dropPolicy, quoted),
-		fmt.Sprintf(createPolicy, quoted, expr, expr),
-	}
-	// One transaction per table: an existing policy (e.g. one from an older
-	// Frame version) is replaced atomically, and concurrent installs
-	// serialize on the table lock instead of racing DROP/CREATE.
-	return db.Transaction(func(tx *gorm.DB) error {
-		for _, sql := range stmts {
-			if err := tx.Exec(sql).Error; err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-}
-
 // bindTenancySQL binds tenancy transaction-locally (is_local = true):
 // Postgres discards it when the transaction that runs the operation ends.
 const bindTenancySQL = "SELECT set_config('app.tenant_id', $1, true), " +

@@ -32,14 +32,3 @@ func WithEnrollmentStrict(strict bool) Option {
 func (p *Provider) SetEnrollmentStrict(strict bool) {
 	p.enrollmentStrict = strict
 }
-
-// WithUnboundMatchAll installs the legacy policy in which a statement with
-// no tenancy binding at all is match-all. The default is fail-closed: only
-// the explicit global marker (match-all contexts) or a bound tenant makes
-// rows visible. Use it only while old Frame versions (session-level
-// binding, no global marker) still run against the same database.
-func WithUnboundMatchAll(enabled bool) Option {
-	return func(p *Provider) {
-		p.unboundMatchAll = enabled
-	}
-}

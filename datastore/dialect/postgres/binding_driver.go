@@ -51,6 +51,11 @@ var ErrBindingChangedInTransaction = errors.New(
 // persists on the pooled server connection and, behind PgBouncer, reaches
 // other clients sharing that server. Prefer SET LOCAL inside a transaction
 // and undo session-level changes before returning the connection.
+//
+// Statements here inherit whatever session state the connection carries
+// (search_path, role, session-level app.* values). Leftover app.* tenancy
+// values never grant rows: the policy also requires app.tenancy_tx to
+// equal the current transaction's stamp, which only a binding sets.
 type UnboundConn interface {
 	UnboundPgxConn() *pgx.Conn
 	UnboundStdlibConn() *stdlib.Conn
@@ -326,20 +331,26 @@ func (c *bindingConn) ExecContext(ctx context.Context, query string, argsV []dri
 	if err != nil {
 		return nil, err
 	}
-	_, explicitStmt := c.explicit[query]
-	if len(args) == 0 && !explicitStmt {
+	if _, explicitStmt := c.explicit[query]; len(args) == 0 && !explicitStmt {
 		// pgx runs argument-less Exec as a simple query, which may hold
 		// several statements; the extended protocol takes one at a time.
-		if stmts := splitStatements(query); len(stmts) > 1 {
-			tag, multiErr := c.execMultiStatement(ctx, b, stmts)
-			if multiErr != nil {
-				return nil, retryable(multiErr)
-			}
-			return driver.RowsAffected(tag.RowsAffected()), nil
+		if res, handled, multiErr := c.execIfMultiStatement(ctx, b, query); handled {
+			return res, multiErr
 		}
 	}
 
-	tag, err := c.execBound(ctx, b, query, args, opts)
+	var tag pgconn.CommandTag
+	if isProcedureCall(query) {
+		// A procedure or DO body may COMMIT. Inside an explicit transaction
+		// that fails (2D000), so the rest of the body never runs unbound.
+		err = c.inTransaction(ctx, b, func() error {
+			var callErr error
+			tag, callErr = c.execBound(ctx, b, query, args, opts)
+			return callErr
+		})
+	} else {
+		tag, err = c.execBound(ctx, b, query, args, opts)
+	}
 	if err != nil && b.Global && !c.inTx && cannotRunInTransaction(err) {
 		// VACUUM, CREATE INDEX CONCURRENTLY, ... cannot share an implicit
 		// transaction with the binding. A match-all context may send them
@@ -351,6 +362,29 @@ func (c *bindingConn) ExecContext(ctx context.Context, query string, argsV []dri
 		return nil, retryable(err)
 	}
 	return driver.RowsAffected(tag.RowsAffected()), nil
+}
+
+// execIfMultiStatement runs query through execMultiStatement when it holds
+// several statements, reporting handled=true. Splitting is only sound with
+// standard_conforming_strings=on; otherwise any ';' is refused.
+func (c *bindingConn) execIfMultiStatement(
+	ctx context.Context, b dialect.TransactionBinding, query string,
+) (driver.Result, bool, error) {
+	if c.pgx().PgConn().ParameterStatus("standard_conforming_strings") != "on" {
+		if strings.Contains(query, ";") {
+			return nil, true, ErrStandardConformingStringsRequired
+		}
+		return nil, false, nil
+	}
+	stmts := splitStatements(query)
+	if len(stmts) <= 1 {
+		return nil, false, nil
+	}
+	tag, err := c.execMultiStatement(ctx, b, stmts)
+	if err != nil {
+		return nil, true, retryable(err)
+	}
+	return driver.RowsAffected(tag.RowsAffected()), true, nil
 }
 
 // execBound runs one statement as a {binding; statement} pipeline.
@@ -395,40 +429,114 @@ func cannotRunInTransaction(err error) bool {
 func (c *bindingConn) execMultiStatement(
 	ctx context.Context, b dialect.TransactionBinding, stmts []string,
 ) (pgconn.CommandTag, error) {
+	hasTxControl := false
 	for _, stmt := range stmts {
 		if isTransactionControl(stmt) {
-			return pgconn.CommandTag{}, ErrTransactionControlInBoundExec
+			hasTxControl = true
 		}
 	}
-	pgxConn := c.pgx()
-	ownTx := pgxConn.PgConn().TxStatus() == 'I'
-	if ownTx {
-		if err := c.beginPipelined(ctx, "BEGIN", b); err != nil {
-			return pgconn.CommandTag{}, err
+	if hasTxControl {
+		if !b.Global {
+			return pgconn.CommandTag{}, ErrTransactionControlInBoundExec
 		}
+		// Match-all contexts (migrations) may control their own
+		// transactions: there is no tenant to escape from.
+		return c.execScript(ctx, b, stmts)
 	}
 
 	var tag pgconn.CommandTag
+	err := c.inTransaction(ctx, b, func() error {
+		var stmtErr error
+		for _, stmt := range stmts {
+			if tag, stmtErr = c.execBound(ctx, b, stmt, nil, stmtOptions{mode: c.mode()}); stmtErr != nil {
+				return stmtErr
+			}
+		}
+		return nil
+	})
+	return tag, err
+}
+
+// execScript runs a match-all multi-statement script that contains its
+// own transaction control, statement by statement: transaction control is
+// sent as is, every other statement with the global binding (inside the
+// script's open transaction, or in its own implicit one). Statements that
+// cannot run in a transaction block are retried alone, as for single
+// statements.
+func (c *bindingConn) execScript(
+	ctx context.Context, b dialect.TransactionBinding, stmts []string,
+) (pgconn.CommandTag, error) {
+	pgxConn := c.pgx()
+	var tag pgconn.CommandTag
 	var err error
 	for _, stmt := range stmts {
-		if tag, err = c.execBound(ctx, b, stmt, nil, stmtOptions{mode: c.mode()}); err != nil {
+		if isTransactionControl(stmt) {
+			tag, err = pgxConn.Exec(ctx, stmt)
+		} else {
+			tag, err = c.execBound(ctx, b, stmt, nil, stmtOptions{mode: c.mode()})
+			if err != nil && pgxConn.PgConn().TxStatus() == 'I' && cannotRunInTransaction(err) {
+				tag, err = pgxConn.Exec(ctx, stmt)
+			}
+		}
+		if err != nil {
 			break
 		}
 	}
-	if ownTx {
-		end := sqlCommit
-		if err != nil {
-			end = sqlRollback
-		}
+	if err != nil && pgxConn.PgConn().TxStatus() != 'I' {
 		endCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), endTransactionTimeout)
-		if _, endErr := pgxConn.Exec(endCtx, end); err == nil {
-			err = endErr
-		}
+		_, _ = pgxConn.Exec(endCtx, sqlRollback)
 		cancel()
-		c.syncTxState()
 	}
+	c.syncTxState()
 	return tag, err
 }
+
+// inTransaction runs fn inside the caller's open transaction, or inside one
+// opened here with the binding and committed afterwards (rolled back if fn
+// fails).
+func (c *bindingConn) inTransaction(ctx context.Context, b dialect.TransactionBinding, fn func() error) error {
+	pgxConn := c.pgx()
+	if pgxConn.PgConn().TxStatus() != 'I' {
+		return fn()
+	}
+	if err := c.beginPipelined(ctx, "BEGIN", b); err != nil {
+		return err
+	}
+	err := fn()
+	end := sqlCommit
+	if err != nil {
+		end = sqlRollback
+	}
+	endCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), endTransactionTimeout)
+	if _, endErr := pgxConn.Exec(endCtx, end); err == nil {
+		err = endErr
+	}
+	cancel()
+	c.syncTxState()
+	return err
+}
+
+// endOwnTx commits (or, after an error, rolls back) a transaction opened by
+// the driver itself, and returns the first error.
+func (c *bindingConn) endOwnTx(ctx context.Context, err error) error {
+	end := sqlCommit
+	if err != nil {
+		end = sqlRollback
+	}
+	endCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), endTransactionTimeout)
+	defer cancel()
+	if _, endErr := c.pgx().Exec(endCtx, end); err == nil {
+		err = endErr
+	}
+	c.syncTxState()
+	return err
+}
+
+// ErrStandardConformingStringsRequired is returned for a multi-statement
+// Exec under a binding when the session has standard_conforming_strings
+// off: statement splitting (like pgx's simple protocol) relies on it.
+var ErrStandardConformingStringsRequired = errors.New(
+	"dialect/postgres: multi-statement Exec under a tenancy binding requires standard_conforming_strings=on")
 
 const (
 	sqlCommit   = "COMMIT"
@@ -453,14 +561,28 @@ func (c *bindingConn) QueryContext(ctx context.Context, query string, argsV []dr
 	if err != nil {
 		return nil, err
 	}
+	// A CALL returning rows may COMMIT inside the procedure; run it in an
+	// explicit transaction (committed when the rows are closed) so that fails.
+	ownTx := isProcedureCall(query) && c.pgx().PgConn().TxStatus() == 'I'
+	if ownTx {
+		if err = c.beginPipelined(ctx, "BEGIN", b); err != nil {
+			return nil, err
+		}
+	}
 	p, rr, err := c.runPipeline(ctx, b, query, args, true, opts)
 	if err != nil {
+		if ownTx {
+			err = c.endOwnTx(ctx, err)
+		}
 		return nil, retryable(err)
 	}
 	src := &resultRows{rr: rr}
 	r := &boundRows{typeMap: c.pgx().TypeMap(), rows: src, onClose: func() error {
 		finishErr := finishPipeline(p)
 		c.invalidate(query, finishErr)
+		if ownTx {
+			finishErr = c.endOwnTx(ctx, finishErr)
+		}
 		return finishErr
 	}}
 	// Preload the first row so database/sql knows the columns (as stdlib).

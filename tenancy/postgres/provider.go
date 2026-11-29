@@ -29,7 +29,6 @@ type Provider struct {
 	mode                tenancy.SecurityMode
 	allowGlobalServices map[string]struct{}
 	enrollmentStrict    bool
-	unboundMatchAll     bool
 }
 
 // New returns a Postgres tenancy provider with optional configuration.
@@ -96,11 +95,7 @@ func (p *Provider) Install(_ context.Context, db *gorm.DB, models []tenancy.Mode
 	if db == nil {
 		return errors.New("tenancy/postgres: nil db")
 	}
-	fn := appTenancyMatchesFn
-	if p.unboundMatchAll {
-		fn = appTenancyMatchesLegacyFn
-	}
-	if err := db.Exec(fn).Error; err != nil {
+	if err := db.Exec(appTenancyMatchesFn).Error; err != nil {
 		return fmt.Errorf("install app_tenancy_matches: %w", err)
 	}
 	for _, m := range models {
@@ -139,12 +134,14 @@ func (p *Provider) applyTenancyPolicy(db *gorm.DB, m tenancy.ModelInfo) error {
 // bindTenancySQL binds tenancy transaction-locally (is_local = true):
 // Postgres discards it when the transaction that runs the operation ends.
 const bindTenancySQL = "SELECT set_config('app.tenant_id', $1, true), " +
-	"set_config('app.partition_id', $2, true), set_config('app.tenancy_global', '', true)"
+	"set_config('app.partition_id', $2, true), set_config('app.tenancy_global', '', true), " +
+	"set_config('app.tenancy_tx', " + tenancyStampExpr + ", true)"
 
 // bindGlobalSQL marks a match-all context explicitly; the fail-closed
 // policy shows every row only when this marker is set.
 const bindGlobalSQL = "SELECT set_config('app.tenant_id', '', true), " +
-	"set_config('app.partition_id', '', true), set_config('app.tenancy_global', '1', true)"
+	"set_config('app.partition_id', '', true), set_config('app.tenancy_global', '1', true), " +
+	"set_config('app.tenancy_tx', " + tenancyStampExpr + ", true)"
 
 // globalBinding is the binding of every match-all context.
 //

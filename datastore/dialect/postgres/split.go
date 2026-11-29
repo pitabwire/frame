@@ -16,22 +16,19 @@ func splitStatements(sql string) []string {
 	for i := 0; i < len(sql); {
 		switch c := sql[i]; {
 		case c == '\'':
-			escaped := i > 0 && (sql[i-1] == 'E' || sql[i-1] == 'e') && (i < 2 || !isIdentByte(sql[i-2]))
-			i = skipQuoted(sql, i, '\'', escaped)
+			i = skipQuoted(sql, i, '\'', false)
+		case isIdentStart(c):
+			i = skipIdentifier(sql, i)
 		case c == '"':
 			i = skipQuoted(sql, i, '"', false)
 		case c == '-' && i+1 < len(sql) && sql[i+1] == '-':
-			if nl := strings.IndexByte(sql[i:], '\n'); nl >= 0 {
-				i += nl + 1
-			} else {
-				i = len(sql)
-			}
+			i = skipLineComment(sql, i)
 		case c == '/' && i+1 < len(sql) && sql[i+1] == '*':
 			i = skipBlockComment(sql, i)
 		case c == '$':
 			i = skipDollarQuoted(sql, i)
 		case c == ';':
-			if stmt := strings.TrimSpace(sql[start:i]); stmt != "" {
+			if stmt := strings.TrimSpace(sql[start:i]); !isEmptyStatement(stmt) {
 				out = append(out, stmt)
 			}
 			i++
@@ -40,15 +37,59 @@ func splitStatements(sql string) []string {
 			i++
 		}
 	}
-	if stmt := strings.TrimSpace(sql[start:]); stmt != "" {
+	if stmt := strings.TrimSpace(sql[start:]); !isEmptyStatement(stmt) {
 		out = append(out, stmt)
 	}
 	return out
 }
 
-func isIdentByte(b byte) bool {
-	return b == '_' || b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z'
+// skipIdentifier returns the index after the identifier or keyword token
+// starting at i. A lone E/e directly followed by a quote starts an E”
+// string, which is skipped with it.
+func skipIdentifier(sql string, i int) int {
+	j := i
+	for j < len(sql) && isIdentContByte(sql[j]) {
+		j++
+	}
+	if j-i == 1 && (sql[i] == 'E' || sql[i] == 'e') && j < len(sql) && sql[j] == '\'' {
+		j = skipQuoted(sql, j, '\'', true)
+	}
+	return j
 }
+
+// skipLineComment returns the index after the -- comment starting at i.
+// Postgres ends it at either \n or \r.
+func skipLineComment(sql string, i int) int {
+	if nl := strings.IndexAny(sql[i:], "\r\n"); nl >= 0 {
+		return i + nl + 1
+	}
+	return len(sql)
+}
+
+// isEmptyStatement reports a fragment holding only whitespace and comments,
+// which Postgres does not execute as a statement.
+func isEmptyStatement(stmt string) bool {
+	for i := 0; i < len(stmt); {
+		switch {
+		case unicode.IsSpace(rune(stmt[i])):
+			i++
+		case strings.HasPrefix(stmt[i:], "--"):
+			i = skipLineComment(stmt, i)
+		case strings.HasPrefix(stmt[i:], "/*"):
+			i = skipBlockComment(stmt, i)
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func isIdentByte(b byte) bool {
+	return b == '_' || b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= 0x80
+}
+
+// isIdentContByte: Postgres identifiers may also contain '$'.
+func isIdentContByte(b byte) bool { return isIdentByte(b) || b == '$' }
 
 // skipQuoted returns the index just past the quoted run starting at i.
 func skipQuoted(sql string, i int, quote byte, backslash bool) int {
@@ -90,9 +131,6 @@ func skipBlockComment(sql string, i int) int {
 // skipDollarQuoted skips $tag$...$tag$ starting at i; a '$' that does not
 // open a dollar quote (e.g. a $1 placeholder) is skipped alone.
 func skipDollarQuoted(sql string, i int) int {
-	if i > 0 && isIdentByte(sql[i-1]) {
-		return i + 1 // part of an identifier
-	}
 	end := i + 1
 	for end < len(sql) && (isIdentByte(sql[end]) && (sql[end] < '0' || sql[end] > '9' || end != i+1)) {
 		end++
@@ -117,7 +155,7 @@ func leadingKeywords(stmt string) (string, string) {
 		case unicode.IsSpace(rune(stmt[i])) || stmt[i] == '(':
 			i++
 		case strings.HasPrefix(stmt[i:], "--"):
-			if nl := strings.IndexByte(stmt[i:], '\n'); nl >= 0 {
+			if nl := strings.IndexAny(stmt[i:], "\r\n"); nl >= 0 {
 				i += nl + 1
 			} else {
 				i = len(stmt)
@@ -145,8 +183,17 @@ func wordAt(words []string, i int) string {
 	return ""
 }
 
+// isProcedureCall reports CALL and DO, whose bodies may contain
+// transaction control (COMMIT/ROLLBACK in a procedure or DO block).
+func isProcedureCall(stmt string) bool {
+	first, _ := leadingKeywords(stmt)
+	return first == "CALL" || first == "DO"
+}
+
 // isTransactionControl reports statements that begin, end or split a
-// transaction.
+// transaction. SET TRANSACTION / SET SESSION CHARACTERISTICS only change
+// characteristics of the current or later transactions and are not
+// transaction control.
 func isTransactionControl(stmt string) bool {
 	first, second := leadingKeywords(stmt)
 	switch first {
@@ -156,4 +203,8 @@ func isTransactionControl(stmt string) bool {
 		return second == "TRANSACTION"
 	}
 	return false
+}
+
+func isIdentStart(b byte) bool {
+	return b == '_' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= 0x80
 }

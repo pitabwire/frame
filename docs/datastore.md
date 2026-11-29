@@ -135,22 +135,31 @@ tenancy, in the same transaction:
 ```sql
 -- scoped contexts (claims, scoped SystemPrincipal)
 SELECT set_config('app.tenant_id', $1, true), set_config('app.partition_id', $2, true),
-       set_config('app.tenancy_global', '', true)
+       set_config('app.tenancy_global', '', true),
+       set_config('app.tenancy_tx', (extract(epoch from transaction_timestamp()))::text, true)
 -- match-all contexts (FailOpen without claims or with Skip, authorized AllowGlobal, migrations)
 SELECT set_config('app.tenant_id', '', true), set_config('app.partition_id', '', true),
-       set_config('app.tenancy_global', '1', true)
+       set_config('app.tenancy_global', '1', true),
+       set_config('app.tenancy_tx', (extract(epoch from transaction_timestamp()))::text, true)
 ```
 
 The `true` makes the settings **transaction-local**: Postgres discards them
 at COMMIT/ROLLBACK. No tenancy state is ever left on a connection.
 
 **The RLS policy is fail-closed.** A row is visible only when
-`app.tenancy_global = '1'` or the row matches `app.tenant_id`, and
-`app.partition_id` when it is set. A statement that escapes the binder,
-such as one on the unbound connection, sees **no rows**; it is never
-match-all. `tenpg.WithUnboundMatchAll(true)` installs the legacy policy,
-where unbound means match-all. It exists only for rollouts that still run
-session-binding Frame versions; see the upgrade notes.
+`app.tenancy_tx` equals the current transaction's stamp **and** either
+`app.tenancy_global = '1'` or the row matches `app.tenant_id` (and
+`app.partition_id` when it is set). The stamp ties the markers to the
+transaction that set them. Settings left over from anywhere else never
+match:
+- session-level values (`SET`, `set_config(..., false)`, older Frame
+  versions);
+- values that survive into a later transaction, for example after a
+  `COMMIT` inside a procedure body.
+
+A statement that escapes the binder, such as one on the unbound
+connection, therefore sees **no rows**; it is never match-all. There is no
+legacy "unbound means match-all" mode.
 
 The Postgres dialect applies it at the `database/sql` driver level, so
 gorm (`Find`, `First`, `Count`, `Create`, `Update`, `Delete`), `Raw`/`Exec`,
@@ -197,14 +206,35 @@ Rules:
   global marker. A request with claims always runs with its own binding.
 - **Transaction control inside a multi-statement `Exec`** (`BEGIN`,
   `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`,
-  `PREPARE TRANSACTION`) is refused under a binding with
+  `PREPARE TRANSACTION`) is refused under a scoped binding with
   `dialectpg.ErrTransactionControlInBoundExec`. The statements after it
   would otherwise run outside the bound transaction. Use `db.Transaction`.
+  Under a **match-all** binding (migrations, AllowGlobal) such scripts are
+  allowed. Migration patches written as `BEGIN; ...; COMMIT;` run
+  statement by statement: transaction control is sent as is, and every
+  other statement is bound inside whatever transaction is open. On error
+  an open transaction is rolled back. `SET TRANSACTION` is an ordinary
+  statement, not transaction control.
+- **`CALL` and `DO`** run inside an explicit transaction (`BEGIN`…`COMMIT`,
+  or the caller's). A `COMMIT` or `ROLLBACK` inside the procedure body
+  therefore fails (`2D000 invalid transaction termination`) instead of
+  running the rest of the body unbound. Procedures that manage their own
+  transactions are not supported through the datastore. Run them on the
+  unbound connection, below, and scope them yourself.
+- **Multi-statement `Exec` requires `standard_conforming_strings = on`**,
+  the Postgres default. With it off, `'\''` quoting changes where statements
+  end, so the splitter refuses with
+  `dialectpg.ErrStandardConformingStringsRequired`. Single statements are
+  unaffected.
 - **Statements that cannot run inside a transaction block** (`VACUUM`,
   `CREATE INDEX CONCURRENTLY`, `ALTER SYSTEM`) need a **match-all context**:
   migrations, FailOpen without claims, or an allowlisted `AllowGlobal`
   principal. They are then sent alone, without the binding. Under claims
   they fail.
+  The statement then runs with whatever session state the connection
+  has. Stale `app.*` values cannot grant rows, because they carry no stamp
+  for the current transaction. Other session settings (`search_path`,
+  `role`) do apply.
 - **Native protocol access** (COPY, LISTEN/NOTIFY):
   `sql.Conn.Raw(func(dc any) error { c := dc.(dialectpg.UnboundConn).UnboundPgxConn(); ... })`.
   - Statements on that connection are **not bound**, and RLS shows them no
@@ -214,7 +244,22 @@ Rules:
     `LISTEN`) persists on the pooled server connection, and behind
     PgBouncer it reaches *other clients* that share that server. Prefer
     `SET LOCAL` inside a transaction, and undo anything session-level
-    before returning the connection.
+    before returning the connection. Stale `app.*` tenancy values there
+    can never match the policy (no current-transaction stamp).
+
+**Trust model: the markers can be set by SQL.** Any statement can call
+`set_config('app.tenancy_global', '1', true)` and a matching
+`app.tenancy_tx` itself, inside the same statement or transaction, and so
+widen what it sees. This is the same trust as before: tenancy RLS protects
+against application bugs and missing scoping, not against SQL written by
+an attacker. Frame never places claim values in SQL text, so request data
+cannot do this. If untrusted SQL is ever allowed (user-defined queries,
+reporting tools on the app role), harden first:
+- move the setter into a `SECURITY DEFINER` function owned by a separate
+  role, and have the policy check a value only that role can write; or
+- run untrusted SQL as a role that cannot call `set_config`
+  (`REVOKE EXECUTE ON FUNCTION set_config FROM ...`) and has no
+  `SET`-able access to `app.*`.
 
 ### Connection poolers (PgBouncer)
 
@@ -284,17 +329,19 @@ cap total backends.
 Frame versions before this change bound tenancy **session-level**, and the
 policy treated an unset tenant as match-all. Two consequences:
 
-- **The new policy is fail-closed, and old pods do not set the global
-  marker.** Once a new pod's migration installs the policy, any old pod's
-  no-claims (FailOpen) or global operations see no rows until that pod is
-  replaced. Old pods with claims are unaffected. If old pods must keep
-  serving such operations during the rollout, install with
-  `tenpg.WithUnboundMatchAll(true)` first, then switch to the default once
-  every pod runs the new version.
+- **The new policy is fail-closed and requires the transaction stamp,
+  which old pods never set.** Once a new pod's migration installs the
+  policy, **every** read by an old pod sees no rows, with or without
+  claims, and its RLS-checked writes fail, until that pod is replaced.
+  There is no compatibility mode: an unbound statement cannot be told
+  apart from an old pod, so allowing one would allow both. Roll out so the
+  migration runs only once no old pod serves traffic: stop or drain old
+  pods first (recreate or blue/green), or accept errors from old pods
+  during the rollout window.
 - **Old pods leave `app.tenant_id` / `app.partition_id` on their backends.**
-  New pods override both on every statement, so they are unaffected. But
-  clean the server sessions anyway, as below, so nothing depends on
-  leftovers.
+  These never match the new policy (no stamp), and new pods override them
+  on every statement. Clean the server sessions anyway, as below, so
+  nothing depends on leftovers.
 
 During and after the rollout, clear server sessions:
 - After the last old pod is gone, run `RECONNECT` on the PgBouncer admin

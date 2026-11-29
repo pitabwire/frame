@@ -162,18 +162,3 @@ func (s *PoolerSuite) TestCancelledMultiStatementExec() {
 		})
 	}
 }
-
-// WithUnboundMatchAll restores the legacy policy (unbound = match-all) for
-// rollouts that still run session-binding pods.
-func (s *PoolerSuite) TestUnboundMatchAllOption() {
-	admin := s.open(strings.Replace(s.direct, poolerAppUser+":"+poolerAppPass, poolerAdminUser+":"+poolerAdminPass, 1),
-		nil, dialect.ConnectionOptions{MaxOpen: 1}, false)
-	models := []tenancy.ModelInfo{{Table: "pooler_rows", TenantColumn: "tenant_id", PartitionColumn: "partition_id"}}
-	s.Require().NoError(tenpg.New(tenpg.WithUnboundMatchAll(true)).Install(context.Background(), admin, models))
-	defer func() { s.Require().NoError(tenpg.New().Install(context.Background(), admin, models)) }()
-
-	db := s.open(s.direct, nil, dialect.ConnectionOptions{MaxOpen: 1}, false)
-	var n int64
-	s.Require().NoError(db.Model(&poolerRow{}).Count(&n).Error)
-	s.Equal(int64(poolerTenants*poolerRowsPerTenant), n, "legacy policy: unbound is match-all")
-}

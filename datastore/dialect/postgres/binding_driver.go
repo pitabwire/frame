@@ -331,6 +331,9 @@ func (c *bindingConn) ExecContext(ctx context.Context, query string, argsV []dri
 	if err != nil {
 		return nil, err
 	}
+	if err = refuseSessionData(b, c.statementSQL(query)); err != nil {
+		return nil, err
+	}
 	if _, explicitStmt := c.explicit[query]; len(args) == 0 && !explicitStmt {
 		// pgx runs argument-less Exec as a simple query, which may hold
 		// several statements; the extended protocol takes one at a time.
@@ -433,6 +436,9 @@ func (c *bindingConn) execMultiStatement(
 	for _, stmt := range stmts {
 		if isTransactionControl(stmt) {
 			hasTxControl = true
+		}
+		if err := refuseSessionData(b, stmt); err != nil {
+			return pgconn.CommandTag{}, err
 		}
 	}
 	if hasTxControl {
@@ -559,6 +565,9 @@ func (c *bindingConn) QueryContext(ctx context.Context, query string, argsV []dr
 
 	query, args, opts, err := c.parseOptions(ctx, query, namedArgs(argsV), true)
 	if err != nil {
+		return nil, err
+	}
+	if err = refuseSessionData(b, c.statementSQL(query)); err != nil {
 		return nil, err
 	}
 	// A CALL returning rows may COMMIT inside the procedure; run it in an
@@ -1086,3 +1095,32 @@ var (
 	_ driver.StmtQueryContext   = (*bindingStmt)(nil)
 	_ UnboundConn               = (*bindingConn)(nil)
 )
+
+// refuseSessionData returns ErrSessionPersistentDataInBoundExec for a
+// statement that would leave row data on the server session (see
+// persistsSessionData) under a scoped binding. Match-all contexts
+// (migrations, AllowGlobal) are trusted and may create session objects.
+// Multi-statement text is checked per statement by execMultiStatement.
+func refuseSessionData(b dialect.TransactionBinding, stmt string) error {
+	if b.Global || !persistsSessionData(stmt) {
+		return nil
+	}
+	return ErrSessionPersistentDataInBoundExec
+}
+
+// statementSQL returns the SQL of query, resolving the name of an explicit
+// prepared statement to the text it was prepared from.
+func (c *bindingConn) statementSQL(query string) string {
+	if sd, ok := c.explicit[query]; ok {
+		return sd.SQL
+	}
+	return query
+}
+
+// ErrSessionPersistentDataInBoundExec is returned for statements under a
+// scoped (claims) binding that would leave row data on the server session
+// past the transaction: WITH HOLD cursors and temporary tables that keep
+// their rows (anything but ON COMMIT DROP / DELETE ROWS). Behind a pooler
+// another client, under other claims, could read them on the same backend.
+var ErrSessionPersistentDataInBoundExec = errors.New(
+	"dialect/postgres: WITH HOLD cursors and row-keeping temporary tables are not allowed under a tenancy binding")

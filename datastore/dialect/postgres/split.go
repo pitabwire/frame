@@ -208,3 +208,160 @@ func isTransactionControl(stmt string) bool {
 func isIdentStart(b byte) bool {
 	return b == '_' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= 0x80
 }
+
+// word is a token of a statement at a parenthesis depth. Literals and
+// quoted identifiers are recorded as the placeholders "'" and `"`, so their
+// contents never read as keywords.
+type word struct {
+	text  string
+	depth int
+}
+
+// statementWords returns the tokens of stmt that are words, literals or
+// quoted identifiers, upper-cased, with their parenthesis depth. Comments
+// are skipped.
+func statementWords(stmt string) []word {
+	var out []word
+	depth := 0
+	for i := 0; i < len(stmt); {
+		c := stmt[i]
+		switch {
+		case c == '(':
+			depth++
+			i++
+		case c == ')':
+			depth--
+			i++
+		case c == '\'':
+			out = append(out, word{"'", depth})
+			i = skipQuoted(stmt, i, '\'', false)
+		case c == '"':
+			out = append(out, word{`"`, depth})
+			i = skipQuoted(stmt, i, '"', false)
+		case c == '$':
+			out = append(out, word{"'", depth})
+			i = skipDollarQuoted(stmt, i)
+		case c == '-' && i+1 < len(stmt) && stmt[i+1] == '-':
+			i = skipLineComment(stmt, i)
+		case c == '/' && i+1 < len(stmt) && stmt[i+1] == '*':
+			i = skipBlockComment(stmt, i)
+		case isIdentStart(c):
+			j := i
+			for j < len(stmt) && isIdentContByte(stmt[j]) {
+				j++
+			}
+			if j-i == 1 && (c == 'E' || c == 'e') && j < len(stmt) && stmt[j] == '\'' {
+				out = append(out, word{"'", depth})
+				i = skipQuoted(stmt, j, '\'', true)
+				continue
+			}
+			out = append(out, word{strings.ToUpper(stmt[i:j]), depth})
+			i = j
+		default:
+			i++
+		}
+	}
+	return out
+}
+
+// persistsSessionData reports statements that leave row data on the server
+// session beyond the transaction: WITH HOLD cursors and temporary tables
+// that keep their rows past COMMIT (CREATE TEMP TABLE, CREATE TEMP TABLE
+// AS, SELECT INTO TEMP), also behind EXPLAIN or PREPARE. Behind a pooler
+// another client can read them on the same backend, outside RLS. Temporary
+// tables created ON COMMIT DROP or ON COMMIT DELETE ROWS keep no rows and
+// are allowed. Statements inside function or DO bodies are not inspected.
+func persistsSessionData(stmt string) bool {
+	all := statementWords(stmt)
+	if len(all) == 0 {
+		return false
+	}
+	base := all[0].depth
+	words := make([]string, 0, len(all))
+	for _, w := range all {
+		if w.depth == base {
+			words = append(words, w.text)
+		}
+	}
+	return wordsPersistSessionData(words)
+}
+
+func wordsPersistSessionData(words []string) bool {
+	if len(words) == 0 {
+		return false
+	}
+	switch words[0] {
+	case "EXPLAIN":
+		i := 1
+		for i < len(words) && (words[i] == "ANALYZE" || words[i] == "ANALYSE" || words[i] == "VERBOSE") {
+			i++
+		}
+		return wordsPersistSessionData(words[i:])
+	case "PREPARE":
+		for i, w := range words {
+			if w == "AS" {
+				return wordsPersistSessionData(words[i+1:])
+			}
+		}
+		return false
+	case "DECLARE":
+		for i := 1; i+1 < len(words) && words[i] != "FOR"; i++ {
+			if words[i] == "WITH" && words[i+1] == "HOLD" {
+				return true
+			}
+		}
+		return false
+	case "CREATE":
+		return createsPersistentTempTable(words)
+	case "SELECT", "WITH":
+		return selectsIntoTemp(words)
+	}
+	return false
+}
+
+func isTempKeyword(w string) bool { return w == "TEMP" || w == "TEMPORARY" }
+
+func createsPersistentTempTable(words []string) bool {
+	i := 1
+	if i+1 < len(words) && words[i] == "OR" && words[i+1] == "REPLACE" {
+		i += 2
+	}
+	if i < len(words) && (words[i] == "GLOBAL" || words[i] == "LOCAL") {
+		i++
+	}
+	if i+1 >= len(words) || !isTempKeyword(words[i]) || words[i+1] != "TABLE" {
+		return false
+	}
+	rest := words[i+1:]
+	for j := range rest {
+		if rest[j] != "ON" || j+2 >= len(rest) || rest[j+1] != sqlCommit {
+			continue
+		}
+		if action := rest[j+2]; action == "DROP" || action == "DELETE" {
+			return false
+		}
+	}
+	return true
+}
+
+func selectsIntoTemp(words []string) bool {
+	for _, w := range words {
+		switch w {
+		case "INSERT", "UPDATE", "DELETE", "MERGE":
+			return false // INTO belongs to the DML, not SELECT INTO
+		}
+	}
+	for i := 0; i+1 < len(words); i++ {
+		if words[i] != "INTO" {
+			continue
+		}
+		next := words[i+1]
+		if (next == "GLOBAL" || next == "LOCAL") && i+2 < len(words) {
+			next = words[i+2]
+		}
+		if isTempKeyword(next) {
+			return true
+		}
+	}
+	return false
+}

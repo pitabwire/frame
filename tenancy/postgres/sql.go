@@ -11,28 +11,39 @@ package postgres
 // DateStyle changes inside the transaction cannot alter the comparison.
 const tenancyStampExpr = "(extract(epoch from transaction_timestamp()))::text"
 
-// appTenancyMatchesFn is the Postgres-side helper installed once per
-// database. It reads the transaction-local settings applied by the
-// provider's binder with every statement:
+// appTenancyBoundFn reports whether the tenancy settings were set by the
+// binder for the current transaction: app.tenancy_tx must equal the current
+// transaction's stamp. Values that outlived their transaction (session-level
+// leftovers from older Frame versions, anything set via the unbound
+// connection, the rest of a procedure body after a COMMIT) never carry it.
+// A plain SQL STABLE function, so the policy evaluates it once per query in
+// an InitPlan.
+const appTenancyBoundFn = `
+CREATE OR REPLACE FUNCTION app_tenancy_bound() RETURNS boolean AS $$
+  SELECT current_setting('app.tenancy_tx', true) IS NOT DISTINCT FROM ` + tenancyStampExpr + `
+$$ LANGUAGE sql STABLE;
+`
+
+// appTenancyMatchesFn is kept for compatibility with custom policies that
+// call it; Frame's own policy inlines the same rules (policyExpr). It is
+// fail-closed like the policy:
 //
-//   - app.tenancy_tx must equal the current transaction's stamp. Values
-//     that outlived their transaction (session-level leftovers from older
-//     Frame versions, anything set via the unbound connection, the rest of a
-//     procedure body after a COMMIT) never carry it, so they match nothing.
+//   - the settings must carry the current transaction's stamp
+//     (app_tenancy_bound);
 //   - app.tenancy_global = '1' (match-all contexts: authorized AllowGlobal,
-//     Frame migrations, FailOpen without claims or with Skip): every row.
+//     Frame migrations, FailOpen without claims or with Skip): every row;
 //   - otherwise the row's tenant must equal app.tenant_id and, when
 //     app.partition_id is set, its partition must appear in that
 //     comma-separated list (empty partition list = the whole tenant).
 //
-// Fail-closed: without a current binding no row is visible.
+// It runs once per row; prefer policyExpr in new policies.
 const appTenancyMatchesFn = `
 CREATE OR REPLACE FUNCTION app_tenancy_matches(
     row_tenant_id text,
     row_partition_id text
 ) RETURNS boolean AS $$
 BEGIN
-    IF current_setting('app.tenancy_tx', true) IS DISTINCT FROM ` + tenancyStampExpr + ` THEN
+    IF NOT app_tenancy_bound() THEN
         RETURN false;
     END IF;
     IF current_setting('app.tenancy_global', true) = '1' THEN
@@ -48,6 +59,18 @@ END;
 $$ LANGUAGE plpgsql STABLE;
 `
 
+// policyExpr is the policy's USING and WITH CHECK expression, with the same
+// rules as app_tenancy_matches. Every setting is read in a scalar subquery,
+// which Postgres evaluates once per query (an InitPlan, re-evaluated on
+// each execution of a cached plan), so only the column comparisons run per
+// row. %[1]s and %[2]s are the quoted tenant and partition columns. An
+// unset tenant yields NULL, so it matches no row.
+const policyExpr = "(SELECT app_tenancy_bound()) AND (" +
+	"(SELECT current_setting('app.tenancy_global', true) = '1') OR (" +
+	"%[1]s = (SELECT nullif(current_setting('app.tenant_id', true), '')) AND (" +
+	"(SELECT coalesce(current_setting('app.partition_id', true), '') = '') OR " +
+	"%[2]s = ANY ((SELECT string_to_array(current_setting('app.partition_id', true), ','))::text[]))))"
+
 // alterEnableRLS, alterForceRLS, dropPolicy, createPolicy are the per-
 // table statements applied by Install. Quoting is performed by the
 // caller (via the dialect adapter's QuoteIdentifier) — these strings
@@ -56,7 +79,5 @@ const (
 	alterEnableRLS = "ALTER TABLE %s ENABLE ROW LEVEL SECURITY"
 	alterForceRLS  = "ALTER TABLE %s FORCE ROW LEVEL SECURITY"
 	dropPolicy     = "DROP POLICY IF EXISTS app_tenancy_isolation ON %s"
-	createPolicy   = "CREATE POLICY app_tenancy_isolation ON %s FOR ALL " +
-		"USING (app_tenancy_matches(%s, %s)) " +
-		"WITH CHECK (app_tenancy_matches(%s, %s))"
+	createPolicy   = "CREATE POLICY app_tenancy_isolation ON %s FOR ALL USING (%s) WITH CHECK (%s)"
 )

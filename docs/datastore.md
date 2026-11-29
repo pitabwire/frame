@@ -153,13 +153,26 @@ at COMMIT/ROLLBACK. No tenancy state is ever left on a connection.
 transaction that set them. Settings left over from anywhere else never
 match:
 - session-level values (`SET`, `set_config(..., false)`, older Frame
-  versions);
+  versions), in any later message. One simple-protocol message is one
+  transaction, so a session-level stamp set in a message matches only
+  within that same message;
 - values that survive into a later transaction, for example after a
   `COMMIT` inside a procedure body.
 
 A statement that escapes the binder, such as one on the unbound
 connection, therefore sees **no rows**; it is never match-all. There is no
 legacy "unbound means match-all" mode.
+
+The policy is written inline on each table. Every setting, and the stamp
+check `app_tenancy_bound()`, is read in a scalar subquery, which Postgres
+evaluates **once per query** (an `InitPlan`, re-evaluated on each execution
+of a cached plan). Only the tenant and partition column comparisons run
+per row, so the policy costs scans no more than a plain `WHERE`.
+`TestPolicyEvaluatesBindingOncePerQuery` checks the plan shape. Install
+replaces existing policies, including ones from earlier Frame versions,
+atomically per table, and is idempotent. `app_tenancy_matches(tenant,
+partition)` is still installed for custom policies that call it. It applies
+the same rules, stamp included, but runs once per row.
 
 The Postgres dialect applies it at the `database/sql` driver level, so
 gorm (`Find`, `First`, `Count`, `Create`, `Update`, `Delete`), `Raw`/`Exec`,
@@ -221,6 +234,20 @@ Rules:
   running the rest of the body unbound. Procedures that manage their own
   transactions are not supported through the datastore. Run them on the
   unbound connection, below, and scope them yourself.
+- **Session-persistent row data is refused under claims** with
+  `dialectpg.ErrSessionPersistentDataInBoundExec`. This covers
+  `DECLARE … CURSOR WITH HOLD`, `CREATE [LOCAL|GLOBAL] TEMP|TEMPORARY TABLE`
+  (with or without `AS`) and `SELECT … INTO TEMP`, also behind `EXPLAIN`
+  or `PREPARE`. Such data outlives the transaction on the server session.
+  Behind PgBouncer the next client on that backend, under other claims,
+  could read it, and RLS does not apply to temporary tables or open
+  cursors.
+  - Allowed under claims: temporary tables created `ON COMMIT DROP` or
+    `ON COMMIT DELETE ROWS`, and cursors without `WITH HOLD`.
+  - Allowed in match-all contexts (migrations, `AllowGlobal`).
+  - Only SQL text sent through the datastore is inspected, not function or
+    `DO` bodies. To rule temporary tables out entirely, revoke the
+    privilege: `REVOKE TEMPORARY ON DATABASE <db> FROM PUBLIC, <app role>`.
 - **Multi-statement `Exec` requires `standard_conforming_strings = on`**,
   the Postgres default. With it off, `'\''` quoting changes where statements
   end, so the splitter refuses with

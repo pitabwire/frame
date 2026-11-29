@@ -95,6 +95,9 @@ func (p *Provider) Install(_ context.Context, db *gorm.DB, models []tenancy.Mode
 	if db == nil {
 		return errors.New("tenancy/postgres: nil db")
 	}
+	if err := db.Exec(appTenancyBoundFn).Error; err != nil {
+		return fmt.Errorf("install app_tenancy_bound: %w", err)
+	}
 	if err := db.Exec(appTenancyMatchesFn).Error; err != nil {
 		return fmt.Errorf("install app_tenancy_matches: %w", err)
 	}
@@ -117,18 +120,24 @@ func (p *Provider) applyTenancyPolicy(db *gorm.DB, m tenancy.ModelInfo) error {
 	tenantCol := quote(m.TenantColumn)
 	partitionCol := quote(m.PartitionColumn)
 
+	expr := fmt.Sprintf(policyExpr, tenantCol, partitionCol)
 	stmts := []string{
 		fmt.Sprintf(alterEnableRLS, quoted),
 		fmt.Sprintf(alterForceRLS, quoted),
 		fmt.Sprintf(dropPolicy, quoted),
-		fmt.Sprintf(createPolicy, quoted, tenantCol, partitionCol, tenantCol, partitionCol),
+		fmt.Sprintf(createPolicy, quoted, expr, expr),
 	}
-	for _, sql := range stmts {
-		if err := db.Exec(sql).Error; err != nil {
-			return err
+	// One transaction per table: an existing policy (e.g. one from an older
+	// Frame version) is replaced atomically, and concurrent installs
+	// serialize on the table lock instead of racing DROP/CREATE.
+	return db.Transaction(func(tx *gorm.DB) error {
+		for _, sql := range stmts {
+			if err := tx.Exec(sql).Error; err != nil {
+				return err
+			}
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
 // bindTenancySQL binds tenancy transaction-locally (is_local = true):

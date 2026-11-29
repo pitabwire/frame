@@ -79,7 +79,10 @@ func (s *PoolerSuite) TestStaleSessionStateNeverMatches() {
 			}
 			var n int64
 			s.Require().NoError(old.Model(&poolerRow{}).Count(&n).Error)
-			s.Zero(n, "session-level values, even with a stamp, match nothing in later transactions")
+			// A session-level stamp equals transaction_timestamp() only within the
+			// message that set it (one simple-Query message is one transaction),
+			// so it matches nothing in later messages.
+			s.Zero(n, "session-level values, even with a stamp, match nothing in later messages")
 
 			db := s.open(target.dsn, tenpg.New(tenpg.WithSecurityMode(tenancy.ModeFailClosed)),
 				dialect.ConnectionOptions{MaxOpen: 1}, false)

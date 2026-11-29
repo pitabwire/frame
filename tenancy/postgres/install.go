@@ -153,6 +153,11 @@ func wantedPolicyExprs(db *gorm.DB, quotedTable, expr string) (*policyExprs, err
 		if err := tx.Raw(probeExprSQL).Scan(&rendered).Error; err != nil {
 			return err
 		}
+		// Dropped explicitly as well: with nested transactions disabled the
+		// rollback below is not a savepoint and would leave it behind.
+		if err := tx.Exec(dropProbeTable).Error; err != nil {
+			return err
+		}
 		return errProbeRollback
 	})
 	if !errors.Is(err, errProbeRollback) {

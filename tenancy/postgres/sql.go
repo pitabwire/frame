@@ -130,7 +130,8 @@ WHERE c.oid = to_regclass(?)`
 // the column types and casts. The transaction is always rolled back.
 const (
 	policyProbeTable = "frame_tenancy_policy_probe"
-	createProbeTable = "CREATE TEMP TABLE " + policyProbeTable + " (LIKE %s)"
+	createProbeTable = "CREATE TEMP TABLE " + policyProbeTable + " (LIKE %s) ON COMMIT DROP"
+	dropProbeTable   = "DROP TABLE pg_temp." + policyProbeTable
 	probeExprSQL     = `SELECT pg_get_expr(polqual, polrelid) AS policy_using,
        pg_get_expr(polwithcheck, polrelid) AS policy_check
 FROM pg_policy WHERE polrelid = 'pg_temp.` + policyProbeTable + `'::regclass`

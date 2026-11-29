@@ -160,7 +160,8 @@ func (s *ProviderTestSuite) TestReinstallRepairsDrift() {
 				"CREATE POLICY app_tenancy_isolation ON rls_entities FOR SELECT USING (true)",
 			"restrictive": "DROP POLICY app_tenancy_isolation ON rls_entities;" +
 				"CREATE POLICY app_tenancy_isolation ON rls_entities AS RESTRICTIVE FOR ALL USING (true)",
-			"role scoped": "ALTER POLICY app_tenancy_isolation ON rls_entities TO " + rlsTestRole,
+			"stale staging policy": "CREATE POLICY app_tenancy_isolation_next ON rls_entities USING (true)",
+			"role scoped":          "ALTER POLICY app_tenancy_isolation ON rls_entities TO " + rlsTestRole,
 			"bound replaced": "CREATE OR REPLACE FUNCTION app_tenancy_bound() RETURNS boolean AS " +
 				"$$ SELECT true $$ LANGUAGE sql STABLE",
 			"matches replaced": "CREATE OR REPLACE FUNCTION app_tenancy_matches(row_tenant_id text, " +
@@ -183,6 +184,10 @@ func (s *ProviderTestSuite) TestReinstallRepairsDrift() {
 					WHERE polrelid = 'rls_entities'::regclass AND polname = 'app_tenancy_isolation'`).
 					Scan(&publicRoles).Error)
 				require.True(t, publicRoles, "policy applies to PUBLIC")
+				var policies int64
+				require.NoError(t, env.adminDB.Raw(`SELECT count(*) FROM pg_policy
+					WHERE polrelid = 'rls_entities'::regclass`).Scan(&policies).Error)
+				require.Equal(t, int64(1), policies, "only Frame's policy remains")
 				var bodies []string
 				require.NoError(t, env.adminDB.Raw(`SELECT prosrc FROM pg_proc
 					WHERE proname IN ('app_tenancy_bound', 'app_tenancy_matches')`).Scan(&bodies).Error)

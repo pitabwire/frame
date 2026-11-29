@@ -40,6 +40,21 @@ type Adapter struct {
 	mu           sync.RWMutex
 	acquireHooks []dialect.AcquireHook
 	releaseHooks []dialect.ReleaseHook
+	binder       dialect.TransactionBinder
+}
+
+// RegisterTransactionBinder implements dialect.TransactionBinderRegistrar.
+func (a *Adapter) RegisterTransactionBinder(fn dialect.TransactionBinder) error {
+	if fn == nil {
+		return errors.New("dialect/postgres: nil transaction binder")
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.binder != nil {
+		return errors.New("dialect/postgres: a transaction binder is already registered")
+	}
+	a.binder = fn
+	return nil
 }
 
 // New returns a fresh Adapter with no registered hooks.
@@ -121,21 +136,36 @@ func (w *pgxDialectConn) Exec(ctx context.Context, query string, args ...any) er
 // therefore return (false, hookErr) on any hook error so the query
 // fails fast rather than running on an unscoped conn.
 func (a *Adapter) makeAcquireDispatcher() func(context.Context, *pgx.Conn) (bool, error) {
+	run := a.acquireHookRunner()
+	if run == nil {
+		return func(context.Context, *pgx.Conn) (bool, error) { return true, nil }
+	}
+	return func(ctx context.Context, conn *pgx.Conn) (bool, error) {
+		if err := run(ctx, conn); err != nil {
+			util.Log(ctx).WithError(err).Warn("dialect/postgres: acquire hook failed; dropping conn")
+			return false, err
+		}
+		return true, nil
+	}
+}
+
+// acquireHookRunner snapshots the registered acquire hooks and returns a
+// function that runs them in order, or nil when there are none.
+func (a *Adapter) acquireHookRunner() func(context.Context, *pgx.Conn) error {
 	a.mu.RLock()
 	hooks := append([]dialect.AcquireHook(nil), a.acquireHooks...)
 	a.mu.RUnlock()
 	if len(hooks) == 0 {
-		return func(context.Context, *pgx.Conn) (bool, error) { return true, nil }
+		return nil
 	}
-	return func(ctx context.Context, conn *pgx.Conn) (bool, error) {
+	return func(ctx context.Context, conn *pgx.Conn) error {
 		wrapped := &pgxDialectConn{c: conn}
 		for _, h := range hooks {
 			if err := h(ctx, wrapped); err != nil {
-				util.Log(ctx).WithError(err).Warn("dialect/postgres: acquire hook failed; dropping conn")
-				return false, err
+				return err
 			}
 		}
-		return true, nil
+		return nil
 	}
 }
 
@@ -223,9 +253,9 @@ func QueryExecMode(dsn string, opts dialect.ConnectionOptions) pgx.QueryExecMode
 	}
 }
 
-// configureSQLDB applies *sql.DB pool sizing. MaxIdleConns is forced
-// to 0 so every release flows through pgxpool, which is the property
-// the hook chain relies on for tenancy hook correctness.
+// configureSQLDB applies *sql.DB pool sizing. MaxIdleConns is forced to 0
+// so released conns go back to pgxpool. Note: database/sql may still hand a
+// released conn directly to a waiter, so acquire hooks are not per-use.
 func configureSQLDB(db *sql.DB, opts dialect.ConnectionOptions) {
 	db.SetMaxIdleConns(0)
 	if opts.MaxOpen > 0 {
@@ -239,10 +269,12 @@ func configureSQLDB(db *sql.DB, opts dialect.ConnectionOptions) {
 // OpenConnection implements dialect.DialectAdapter.
 //
 // Pool sizing notes:
-//   - MaxIdleConns is forced to 0 on the *sql.DB so every release goes
-//     through pgxpool — this is the property the hook chain relies on
-//     to guarantee PrepareConn fires per query, never leaking
-//     session state between requests.
+//   - Tenancy is applied per statement by the TransactionBinder (see
+//     binding_driver.go); it does not depend on how database/sql reuses
+//     connections. Generic acquire/release hooks still run on pgxpool
+//     acquire/release only, so they must not carry per-request state.
+//   - MaxIdleConns is forced to 0 so released conns return to pgxpool
+//     (and its AfterRelease hooks) instead of idling in sql.DB.
 //   - MaxOpenConns mirrors pgxpool.MaxConns so sql.DB never tries to
 //     open more conns than the pool allows.
 func (a *Adapter) OpenConnection(
@@ -281,7 +313,13 @@ func (a *Adapter) OpenConnection(
 		return nil, nil, nil, fmt.Errorf("unable to record database stats: %w", statErr)
 	}
 
-	connector := stdlib.GetPoolConnector(pgxPool)
+	var connector = stdlib.GetPoolConnector(pgxPool)
+	a.mu.RLock()
+	binder := a.binder
+	a.mu.RUnlock()
+	if binder != nil {
+		connector = &bindingConnector{inner: connector, binder: binder}
+	}
 	sqlDB := sql.OpenDB(connector)
 	configureSQLDB(sqlDB, opts)
 
@@ -362,4 +400,7 @@ func (a *Adapter) AdvisoryLock(ctx context.Context, db *gorm.DB, id int64) (func
 	}
 }
 
-var _ dialect.DialectAdapter = (*Adapter)(nil)
+var (
+	_ dialect.DialectAdapter             = (*Adapter)(nil)
+	_ dialect.TransactionBinderRegistrar = (*Adapter)(nil)
+)

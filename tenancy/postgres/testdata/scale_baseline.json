@@ -1,0 +1,21 @@
+{
+  "comment": "Measured with FRAME_SCALE_QUERIES=1000000 physical statements, 300 workers, pool 10, through the counting proxy (make test-scale) on a 32-core workstation, Postgres 17, PgBouncer 1.26.1. A run fails when p99 > p99_ms * FRAME_SCALE_TOLERANCE or throughput < min_qps / FRAME_SCALE_TOLERANCE (tolerance default 3, CI 6).",
+  "backends": {
+    "direct": {
+      "p99_ms": 313,
+      "min_qps": 16103
+    },
+    "pgbouncer-transaction-prepared": {
+      "p99_ms": 307,
+      "min_qps": 16594
+    },
+    "pgbouncer-transaction-simple": {
+      "p99_ms": 319,
+      "min_qps": 15809
+    },
+    "pgbouncer-session": {
+      "p99_ms": 295,
+      "min_qps": 17090
+    }
+  }
+}

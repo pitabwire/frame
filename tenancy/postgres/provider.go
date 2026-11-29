@@ -13,16 +13,17 @@ import (
 )
 
 // Provider is the Postgres concrete tenancy.Provider. It installs RLS
-// policies during Migrate and binds per-request tenancy state via
-// pgxpool acquire/release hooks (no transactions required).
+// policies during Migrate and binds per-request tenancy state
+// transaction-locally on every operation (see resolveBinding).
 //
 // Security modes (see tenancy.SecurityMode):
 //   - ModeFailOpen (default): nil/empty/Skip → clear session (match-all).
 //   - ModeHybrid / ModeFailClosed: require bindable claims or authorized
 //     SystemPrincipal; bare Skip rejected; partition-only rejected.
 //
-// Connection poolers: session-scoped GUCs require session affinity
-// (direct Postgres or PgBouncer pool_mode=session). See docs/datastore.md.
+// Binding is transaction-scoped and stateless: every operation's
+// transaction starts with set_config(..., true), so it works unchanged behind
+// PgBouncer in transaction mode. See docs/datastore.md.
 type Provider struct {
 	adapter             dialect.DialectAdapter
 	mode                tenancy.SecurityMode
@@ -94,6 +95,9 @@ func (p *Provider) Install(_ context.Context, db *gorm.DB, models []tenancy.Mode
 	if db == nil {
 		return errors.New("tenancy/postgres: nil db")
 	}
+	if err := db.Exec(appTenancyBoundFn).Error; err != nil {
+		return fmt.Errorf("install app_tenancy_bound: %w", err)
+	}
 	if err := db.Exec(appTenancyMatchesFn).Error; err != nil {
 		return fmt.Errorf("install app_tenancy_matches: %w", err)
 	}
@@ -116,31 +120,60 @@ func (p *Provider) applyTenancyPolicy(db *gorm.DB, m tenancy.ModelInfo) error {
 	tenantCol := quote(m.TenantColumn)
 	partitionCol := quote(m.PartitionColumn)
 
+	expr := fmt.Sprintf(policyExpr, tenantCol, partitionCol)
 	stmts := []string{
 		fmt.Sprintf(alterEnableRLS, quoted),
 		fmt.Sprintf(alterForceRLS, quoted),
 		fmt.Sprintf(dropPolicy, quoted),
-		fmt.Sprintf(createPolicy, quoted, tenantCol, partitionCol, tenantCol, partitionCol),
+		fmt.Sprintf(createPolicy, quoted, expr, expr),
 	}
-	for _, sql := range stmts {
-		if err := db.Exec(sql).Error; err != nil {
-			return err
+	// One transaction per table: an existing policy (e.g. one from an older
+	// Frame version) is replaced atomically, and concurrent installs
+	// serialize on the table lock instead of racing DROP/CREATE.
+	return db.Transaction(func(tx *gorm.DB) error {
+		for _, sql := range stmts {
+			if err := tx.Exec(sql).Error; err != nil {
+				return err
+			}
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
-// WireAdapter implements tenancy.Provider.
+// bindTenancySQL binds tenancy transaction-locally (is_local = true):
+// Postgres discards it when the transaction that runs the operation ends.
+const bindTenancySQL = "SELECT set_config('app.tenant_id', $1, true), " +
+	"set_config('app.partition_id', $2, true), set_config('app.tenancy_global', '', true), " +
+	"set_config('app.tenancy_tx', " + tenancyStampExpr + ", true)"
+
+// bindGlobalSQL marks a match-all context explicitly; the fail-closed
+// policy shows every row only when this marker is set.
+const bindGlobalSQL = "SELECT set_config('app.tenant_id', '', true), " +
+	"set_config('app.partition_id', '', true), set_config('app.tenancy_global', '1', true), " +
+	"set_config('app.tenancy_tx', " + tenancyStampExpr + ", true)"
+
+// globalBinding is the binding of every match-all context.
+//
+//nolint:gochecknoglobals // immutable value
+var globalBinding = dialect.TransactionBinding{SQL: bindGlobalSQL, Global: true}
+
+// WireAdapter implements tenancy.Provider. It registers a stateless
+// TransactionBinder: every datastore operation runs in a transaction whose
+// first statement binds the caller's tenancy with set_config(..., true).
+// No session-level state is set on connections, so the binding is correct
+// behind PgBouncer transaction pooling and under database/sql connection
+// hand-off.
 func (p *Provider) WireAdapter(adapter dialect.DialectAdapter) error {
 	if adapter == nil {
 		return errors.New("tenancy/postgres: nil adapter")
 	}
-	p.adapter = adapter
-	if err := adapter.RegisterAcquireHook(p.beforeAcquire); err != nil {
-		return fmt.Errorf("register acquire hook: %w", err)
+	registrar, ok := adapter.(dialect.TransactionBinderRegistrar)
+	if !ok {
+		return fmt.Errorf("tenancy/postgres: adapter %q cannot apply transaction-scoped bindings", adapter.Name())
 	}
-	if err := adapter.RegisterReleaseHook(p.afterRelease); err != nil {
-		return fmt.Errorf("register release hook: %w", err)
+	p.adapter = adapter
+	if err := registrar.RegisterTransactionBinder(p.resolveBinding); err != nil {
+		return fmt.Errorf("register transaction binder: %w", err)
 	}
 	return nil
 }
@@ -148,62 +181,70 @@ func (p *Provider) WireAdapter(adapter dialect.DialectAdapter) error {
 // WireGorm implements tenancy.Provider.
 func (*Provider) WireGorm(_ *gorm.DB) error { return nil }
 
-// beforeAcquire binds tenancy session GUCs per SecurityMode resolution order.
+// resolveBinding decides the tenancy binding for the operation carried by ctx
+// per SecurityMode. Match-all contexts (FailOpen without claims, explicit
+// Skip in FailOpen, authorized AllowGlobal including Frame migrations) get
+// the explicit global marker; the policy is otherwise fail-closed.
 // See design: Transparent Multi-Tenant Isolation for Frame.
-func (p *Provider) beforeAcquire(ctx context.Context, conn dialect.DialectConn) error {
+func (p *Provider) resolveBinding(ctx context.Context) (dialect.TransactionBinding, error) {
 	if sp, ok := tenancy.SystemPrincipalFromContext(ctx); ok {
-		return p.acquireWithPrincipal(ctx, conn, sp)
+		return p.bindingForPrincipal(ctx, sp)
 	}
-	return p.acquireWithClaims(ctx, conn, tenancy.ClaimsFromContext(ctx))
+	return p.bindingForClaims(tenancy.ClaimsFromContext(ctx))
 }
 
-func (p *Provider) acquireWithPrincipal(
-	ctx context.Context, conn dialect.DialectConn, sp tenancy.SystemPrincipal,
-) error {
+func (p *Provider) bindingForPrincipal(
+	ctx context.Context, sp tenancy.SystemPrincipal,
+) (dialect.TransactionBinding, error) {
 	// (1) Authorized global elevation → match-all
 	if sp.AllowGlobal {
 		if p.mode.IsSecure() && !p.allowGlobalAuthorized(ctx, sp) {
-			return tenancy.ErrAllowGlobalDenied
+			return dialect.TransactionBinding{}, tenancy.ErrAllowGlobalDenied
 		}
-		return clearSession(ctx, conn)
+		return globalBinding, nil
 	}
 	// (2) Scoped system principal → bind principal scope
 	if sp.TenantID == "" {
-		return tenancy.ErrTenantIDRequired
+		return dialect.TransactionBinding{}, tenancy.ErrTenantIDRequired
 	}
 	bind := (&tenancy.Claims{TenantID: sp.TenantID, PartitionIDs: sp.PartitionIDs}).Normalize()
 	if err := bind.Validate(); err != nil {
-		return err
+		return dialect.TransactionBinding{}, err
 	}
-	return bindSession(ctx, conn, bind)
+	return tenancyBinding(bind), nil
 }
 
-func (p *Provider) acquireWithClaims(
-	ctx context.Context, conn dialect.DialectConn, claims *tenancy.Claims,
-) error {
+func (p *Provider) bindingForClaims(claims *tenancy.Claims) (dialect.TransactionBinding, error) {
 	// (3) Explicit Skip without SystemPrincipal
 	if claims != nil && claims.Skip {
 		if p.mode == tenancy.ModeFailOpen {
-			return clearSession(ctx, conn)
+			return globalBinding, nil
 		}
-		return tenancy.ErrSkipNotPermitted
+		return dialect.TransactionBinding{}, tenancy.ErrSkipNotPermitted
 	}
 	// (4) Normal claims bind
 	if claims != nil && !claims.IsEmpty() {
 		claims = claims.Normalize()
 		if p.mode.IsSecure() && claims.TenantID == "" {
-			return tenancy.ErrTenantIDRequired
+			return dialect.TransactionBinding{}, tenancy.ErrTenantIDRequired
 		}
 		if err := claims.Validate(); err != nil {
-			return err
+			return dialect.TransactionBinding{}, err
 		}
-		return bindSession(ctx, conn, claims)
+		return tenancyBinding(claims), nil
 	}
 	// (5) Missing / empty claims
 	if p.mode == tenancy.ModeFailOpen {
-		return clearSession(ctx, conn)
+		return globalBinding, nil
 	}
-	return tenancy.ErrClaimsRequired
+	return dialect.TransactionBinding{}, tenancy.ErrClaimsRequired
+}
+
+func tenancyBinding(claims *tenancy.Claims) dialect.TransactionBinding {
+	return dialect.TransactionBinding{
+		SQL:  bindTenancySQL,
+		Args: []any{claims.TenantID, strings.Join(claims.PartitionIDs, ",")},
+	}
 }
 
 func (p *Provider) allowGlobalAuthorized(ctx context.Context, sp tenancy.SystemPrincipal) bool {
@@ -215,29 +256,6 @@ func (p *Provider) allowGlobalAuthorized(ctx context.Context, sp tenancy.SystemP
 	}
 	_, ok := p.allowGlobalServices[sp.ServiceName]
 	return ok
-}
-
-func bindSession(ctx context.Context, conn dialect.DialectConn, claims *tenancy.Claims) error {
-	if err := conn.Exec(
-		ctx,
-		"SELECT set_config('app.tenant_id', $1, false), set_config('app.partition_id', $2, false)",
-		claims.TenantID,
-		strings.Join(claims.PartitionIDs, ","),
-	); err != nil {
-		return fmt.Errorf("set tenancy session vars: %w", err)
-	}
-	return nil
-}
-
-func (p *Provider) afterRelease(ctx context.Context, conn dialect.DialectConn) error {
-	return clearSession(ctx, conn)
-}
-
-func clearSession(ctx context.Context, conn dialect.DialectConn) error {
-	return conn.Exec(
-		ctx,
-		"SELECT set_config('app.tenant_id', '', false), set_config('app.partition_id', '', false)",
-	)
 }
 
 var (

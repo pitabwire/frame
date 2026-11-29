@@ -9,6 +9,7 @@ package dialect
 import (
 	"context"
 	"database/sql"
+	"reflect"
 	"time"
 
 	"gorm.io/gorm"
@@ -104,4 +105,46 @@ type ConnectionOptions struct {
 	SkipDefaultTransaction bool
 	InsertBatchSize        int
 	PreparedStatements     bool
+}
+
+// TransactionBinding is per-operation session state that an adapter applies
+// transaction-locally as the first statement of the transaction that runs
+// the operation, e.g.
+//
+//	SELECT set_config('app.tenant_id', $1, true), set_config('app.partition_id', $2, true)
+//
+// Postgres discards it at COMMIT/ROLLBACK, so no state outlives the
+// operation on the connection. That is what makes it correct behind
+// transaction-mode poolers and under database/sql connection hand-off.
+// The zero value binds nothing.
+type TransactionBinding struct {
+	SQL  string
+	Args []any
+	// Global marks a match-all binding. A statement that cannot run in a
+	// transaction block (VACUUM, CREATE INDEX CONCURRENTLY) may be sent
+	// without a Global binding; it is never sent without a scoped one.
+	Global bool
+}
+
+// IsZero reports whether the binding has nothing to apply.
+func (b TransactionBinding) IsZero() bool { return b.SQL == "" }
+
+// Equal reports whether two bindings apply the same state.
+func (b TransactionBinding) Equal(o TransactionBinding) bool {
+	return b.SQL == o.SQL && b.Global == o.Global && reflect.DeepEqual(b.Args, o.Args)
+}
+
+// TransactionBinder resolves the binding for the operation carried by ctx.
+// An error rejects the operation (e.g. claims required but missing).
+type TransactionBinder func(ctx context.Context) (TransactionBinding, error)
+
+// TransactionBinderRegistrar is implemented by adapters that can apply a
+// TransactionBinding to every operation. Every statement outside an
+// explicit transaction then runs in an implicit transaction together with
+// the binding, and every explicit transaction is bound by its first
+// statement.
+type TransactionBinderRegistrar interface {
+	// RegisterTransactionBinder installs the binder. Must be called
+	// before OpenConnection. At most one binder may be registered.
+	RegisterTransactionBinder(fn TransactionBinder) error
 }

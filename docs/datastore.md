@@ -63,9 +63,9 @@ Use config or pool options:
 Tenancy enforcement lives in the top-level `tenancy/` package. The
 default Postgres provider installs Row-Level Security policies on every
 model that satisfies `tenancy.Tenanted` (which `data.BaseModel` does
-out of the box), and binds per-request tenancy state to each database
-connection through pgxpool acquire/release hooks. Application code
-never references `tenant_id` or `partition_id` directly.
+out of the box), and binds per-request tenancy state
+**transaction-locally on every operation** (see *Binding model* below).
+Application code never references `tenant_id` or `partition_id` directly.
 
 ### When enforcement applies
 
@@ -93,7 +93,7 @@ Env: `FRAME_TENANCY_SECURITY_MODE=hybrid|fail_closed|fail_open`.
 Stock default remains **fail-open** for compatibility. See
 [Transparent Multi-Tenant Isolation](superpowers/specs/2026-07-25-transparent-multi-tenant-isolation.md).
 
-Partition IDs must not contain `,` (CSV encoding in the session GUC).
+Partition IDs must not contain `,` (CSV encoding in the tenancy GUC).
 Call `claims.Validate()` (or let the provider do it on acquire) to catch
 this early. `Claims.Normalize()` / `WithClaims` / `ClaimsFromAuth` trim
 whitespace and dedupe partition IDs.
@@ -127,17 +127,264 @@ attribution**, not for read isolation or Keto:
 Interactive user tokens should carry `access_id` from login/consent when a
 grant exists; do not invent Keto paths of the form `tenant/partition/access`.
 
+### Binding model (stateless, transaction-scoped)
+
+Every datastore statement is sent together with a binding of the caller's
+tenancy, in the same transaction:
+
+```sql
+-- scoped contexts (claims, scoped SystemPrincipal)
+SELECT set_config('app.tenant_id', $1, true), set_config('app.partition_id', $2, true),
+       set_config('app.tenancy_global', '', true),
+       set_config('app.tenancy_tx', (extract(epoch from transaction_timestamp()))::text, true)
+-- match-all contexts (FailOpen without claims or with Skip, authorized AllowGlobal, migrations)
+SELECT set_config('app.tenant_id', '', true), set_config('app.partition_id', '', true),
+       set_config('app.tenancy_global', '1', true),
+       set_config('app.tenancy_tx', (extract(epoch from transaction_timestamp()))::text, true)
+```
+
+The `true` makes the settings **transaction-local**: Postgres discards them
+at COMMIT/ROLLBACK. No tenancy state is ever left on a connection.
+
+**The RLS policy is fail-closed.** A row is visible only when
+`app.tenancy_tx` equals the current transaction's stamp **and** either
+`app.tenancy_global = '1'` or the row matches `app.tenant_id` (and
+`app.partition_id` when it is set). The stamp ties the markers to the
+transaction that set them. Settings left over from anywhere else never
+match:
+- session-level values (`SET`, `set_config(..., false)`, older Frame
+  versions), in any later message. One simple-protocol message is one
+  transaction, so a session-level stamp set in a message matches only
+  within that same message;
+- values that survive into a later transaction, for example after a
+  `COMMIT` inside a procedure body.
+
+A statement that escapes the binder, such as one on the unbound
+connection, therefore sees **no rows**; it is never match-all. There is no
+legacy "unbound means match-all" mode.
+
+The policy is written inline on each table. Every setting, and the stamp
+check `app_tenancy_bound()`, is read in a scalar subquery, which Postgres
+evaluates **once per query** (an `InitPlan`, re-evaluated on each execution
+of a cached plan). Only the tenant and partition column comparisons run
+per row, so the policy costs scans no more than a plain `WHERE`.
+`TestPolicyEvaluatesBindingOncePerQuery` checks the plan shape. Install
+replaces existing policies, including ones from earlier Frame versions,
+atomically per table, and is idempotent. `app_tenancy_matches(tenant,
+partition)` is still installed for custom policies that call it. It applies
+the same rules, stamp included, but runs once per row.
+
+The Postgres dialect applies it at the `database/sql` driver level, so
+gorm (`Find`, `First`, `Count`, `Create`, `Update`, `Delete`), `Raw`/`Exec`,
+`sql.DB`/`sql.Conn` calls and prepared statements cannot bypass it:
+
+| Operation | What is sent | Round trips |
+|---|---|---|
+| Any statement | pipeline `{binding; statement}` closed by one Sync. Outside a transaction both run in **one implicit transaction**; inside one they run in it | 1, same as the bare statement |
+| `BeginTx` (`db.Transaction`, gorm default write transactions) | pipeline `{BEGIN; binding}` | 1, same as `BEGIN` |
+| Argument-less `Exec` holding several statements | split on top-level `;` (quotes, dollar quotes and comments respected); each statement is sent as `{binding; statement}` inside one transaction: the caller's, or `BEGIN`…`COMMIT` around them, rolled back on error | 1 per statement (+2 when not already in a transaction) |
+
+Claim values are **always bind parameters**. They are never placed into SQL
+text, so hostile values (quotes, backslashes, `$1`, `E''`, `;`) cannot
+change a statement (`TestHostileClaimValuesNeverAlterSQL`). Connections in
+simple-protocol mode send bound statements exec-style: unnamed statements
+with untyped text parameters and text results. Results match the simple
+protocol, and this is safe behind PgBouncer transaction mode. One
+divergence: the simple protocol substitutes arguments as literals that
+Postgres types from context, whereas untyped parameters are typed by the
+server's parameter inference. That is the same for ordinary columns and
+casts, but an argument whose type cannot be inferred (e.g. `SELECT $1`
+with no cast) arrives as `text`.
+
+The binding is **re-sent with every statement**, inside transactions too.
+`ROLLBACK TO SAVEPOINT` discards a `set_config` made inside the savepoint,
+so re-sending means no statement can ever run unbound. It costs no round
+trips.
+
+Results are requested in exactly the formats pgx stdlib requests and
+converted with stdlib's own code. `database/sql` therefore returns
+identical values for every type and every `default_query_exec_mode`
+(`cache_statement`, `exec`, `describe_exec`, `cache_describe`,
+`simple_protocol`). `TestBoundResultsMatchStdlib` checks this.
+
+Rules:
+- **Nested transactions** (gorm savepoints) reuse the outer binding.
+- **Mixing tenants in a transaction is forbidden:** a statement inside a
+  transaction whose context resolves a *different* binding fails with
+  `dialectpg.ErrBindingChangedInTransaction`, rather than silently running
+  under the outer tenant. This includes a transaction that started without
+  claims.
+- **Match-all is explicit:** FailOpen without claims, FailOpen `Skip`, and
+  authorized `AllowGlobal` principals (including Frame migrations) bind the
+  global marker. A request with claims always runs with its own binding.
+- **Transaction control inside a multi-statement `Exec`** (`BEGIN`,
+  `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`,
+  `PREPARE TRANSACTION`) is refused under a scoped binding with
+  `dialectpg.ErrTransactionControlInBoundExec`. The statements after it
+  would otherwise run outside the bound transaction. Use `db.Transaction`.
+  Under a **match-all** binding (migrations, AllowGlobal) such scripts are
+  allowed. Migration patches written as `BEGIN; ...; COMMIT;` run
+  statement by statement: transaction control is sent as is, and every
+  other statement is bound inside whatever transaction is open. On error
+  an open transaction is rolled back. `SET TRANSACTION` is an ordinary
+  statement, not transaction control.
+- **`CALL` and `DO`** run inside an explicit transaction (`BEGIN`…`COMMIT`,
+  or the caller's). A `COMMIT` or `ROLLBACK` inside the procedure body
+  therefore fails (`2D000 invalid transaction termination`) instead of
+  running the rest of the body unbound. Procedures that manage their own
+  transactions are not supported through the datastore. Run them on the
+  unbound connection, below, and scope them yourself.
+- **Session-persistent row data is refused under claims** with
+  `dialectpg.ErrSessionPersistentDataInBoundExec`. This covers
+  `DECLARE … CURSOR WITH HOLD`, `CREATE [LOCAL|GLOBAL] TEMP|TEMPORARY TABLE`
+  (with or without `AS`) and `SELECT … INTO TEMP`, also behind `EXPLAIN`
+  or `PREPARE`. Such data outlives the transaction on the server session.
+  Behind PgBouncer the next client on that backend, under other claims,
+  could read it, and RLS does not apply to temporary tables or open
+  cursors.
+  - Allowed under claims: temporary tables created `ON COMMIT DROP` or
+    `ON COMMIT DELETE ROWS`, and cursors without `WITH HOLD`.
+  - Allowed in match-all contexts (migrations, `AllowGlobal`).
+  - Only SQL text sent through the datastore is inspected, not function or
+    `DO` bodies. To rule temporary tables out entirely, revoke the
+    privilege: `REVOKE TEMPORARY ON DATABASE <db> FROM PUBLIC, <app role>`.
+- **Multi-statement `Exec` requires `standard_conforming_strings = on`**,
+  the Postgres default. With it off, `'\''` quoting changes where statements
+  end, so the splitter refuses with
+  `dialectpg.ErrStandardConformingStringsRequired`. Single statements are
+  unaffected.
+- **Statements that cannot run inside a transaction block** (`VACUUM`,
+  `CREATE INDEX CONCURRENTLY`, `ALTER SYSTEM`) need a **match-all context**:
+  migrations, FailOpen without claims, or an allowlisted `AllowGlobal`
+  principal. They are then sent alone, without the binding. Under claims
+  they fail.
+  The statement then runs with whatever session state the connection
+  has. Stale `app.*` values cannot grant rows, because they carry no stamp
+  for the current transaction. Other session settings (`search_path`,
+  `role`) do apply.
+- **Native protocol access** (COPY, LISTEN/NOTIFY):
+  `sql.Conn.Raw(func(dc any) error { c := dc.(dialectpg.UnboundConn).UnboundPgxConn(); ... })`.
+  - Statements on that connection are **not bound**, and RLS shows them no
+    rows. Scope them yourself, or run them in a `BeginTx` transaction opened
+    with the caller's claims.
+  - **Warning:** session-level state set there (`SET`, `set_config(..., false)`,
+    `LISTEN`) persists on the pooled server connection, and behind
+    PgBouncer it reaches *other clients* that share that server. Prefer
+    `SET LOCAL` inside a transaction, and undo anything session-level
+    before returning the connection. Stale `app.*` tenancy values there
+    can never match the policy (no current-transaction stamp).
+
+**Trust model: the markers can be set by SQL.** Any statement can call
+`set_config('app.tenancy_global', '1', true)` and a matching
+`app.tenancy_tx` itself, inside the same statement or transaction, and so
+widen what it sees. This is the same trust as before: tenancy RLS protects
+against application bugs and missing scoping, not against SQL written by
+an attacker. Frame never places claim values in SQL text, so request data
+cannot do this. If untrusted SQL is ever allowed (user-defined queries,
+reporting tools on the app role), harden first:
+- move the setter into a `SECURITY DEFINER` function owned by a separate
+  role, and have the policy check a value only that role can write; or
+- run untrusted SQL as a role that cannot call `set_config`
+  (`REVOKE EXECUTE ON FUNCTION set_config FROM ...`) and has no
+  `SET`-able access to `app.*`.
+
 ### Connection poolers (PgBouncer)
 
-Session GUCs require **session affinity** to the Postgres backend:
+Because no state is kept per connection, all pooling modes are correct:
 
 - Direct Postgres: supported
 - PgBouncer `pool_mode=session`: supported
-- PgBouncer `pool_mode=transaction` / `statement`: **not safe** with
-  this provider
+- PgBouncer `pool_mode=transaction`: **supported and recommended for
+  scale**. Each operation is exactly one transaction, which is the unit
+  PgBouncer multiplexes.
+- `pool_mode=statement`: not supported. Explicit multi-statement
+  transactions cannot work there, with or without tenancy.
 
-Keep Frame's pool small (`DATABASE_MAX_OPEN_CONNECTIONS`) and let
-PgBouncer cap total backends when used.
+**Prepared statements behind transaction pooling:** PgBouncer 1.21+ with
+`max_prepared_statements > 0` handles protocol-level prepared statements.
+Frame's `PreparedStatements` option (pgx statement cache) and gorm
+`PrepareStmt` then work unchanged. Without that setting, use
+`PreparedStatements=false` (pgx `exec` mode) or the simple protocol.
+
+**Cost:** the binding adds no round trips. It is pipelined with the
+statement it scopes. It adds one small statement per statement. `make bench-tenancy` counts round trips with a
+protocol-level proxy. Compared with the previous session-level design
+(`set_config` on every acquire plus a reset on release):
+
+| Benchmark (through the counting proxy) | Before: round trips, latency | After: round trips, latency |
+|---|---|---|
+| point select | 3, 276µs | 1, 171µs |
+| insert | 3, 270µs | 1, 164µs |
+| transaction (2 statements) | 6, 596µs | 4, 597µs |
+| parallel point select (direct, no proxy) | 23.2µs/op | 16.1µs/op |
+
+Allocations rise because each statement carries a pipelined binding:
+- select: 104 → 133 per op;
+- insert: 84 → 104 per op;
+- transaction: 169 → 266 per op;
+- parallel select: 64 → 83 per op.
+
+The transaction benchmark is level with the old design: the binding is
+re-sent with every statement so savepoints cannot drop it, and that offsets
+the two round trips saved.
+
+**Scale:** `make test-scale` runs 1,000,000 physical statements (counted on
+the wire) per backend:
+- direct Postgres;
+- PgBouncer transaction mode with prepared statements;
+- PgBouncer transaction mode with the simple protocol;
+- PgBouncer session mode. The load is mixed raw SQL, `Find`, `Count`,
+`Create`, `Update`, explicit transactions and unbound `AllowGlobal`
+operations (which would expose stale session state), from 300 goroutines across
+1,000 tenants and 2 partitions, on a pool of 10. The suite asserts:
+- zero cross-tenant rows, zero match-all observations, zero stale
+  bindings, zero errors;
+- no goroutine, connection or heap leaks;
+- latency and throughput within the tolerance of
+  `tenancy/postgres/testdata/scale_baseline.json`.
+
+A 30,000-statement short form runs in every `go test`.
+
+`database/sql` connection hand-off on a saturated pool is also safe: a
+reused connection carries nothing.
+
+Keep Frame's pool small (`DATABASE_MAX_OPEN_CONNECTIONS`) and let PgBouncer
+cap total backends.
+
+### Upgrade notes: rolling out behind a shared PgBouncer
+
+Frame versions before this change bound tenancy **session-level**, and the
+policy treated an unset tenant as match-all. Two consequences:
+
+- **The new policy is fail-closed and requires the transaction stamp,
+  which old pods never set.** Once a new pod's migration installs the
+  policy, **every** read by an old pod sees no rows, with or without
+  claims, and its RLS-checked writes fail, until that pod is replaced.
+  There is no compatibility mode: an unbound statement cannot be told
+  apart from an old pod, so allowing one would allow both. Roll out so the
+  migration runs only once no old pod serves traffic: stop or drain old
+  pods first (recreate or blue/green), or accept errors from old pods
+  during the rollout window.
+- **Old pods leave `app.tenant_id` / `app.partition_id` on their backends.**
+  These never match the new policy (no stamp), and new pods override them
+  on every statement. Clean the server sessions anyway, as below, so
+  nothing depends on leftovers.
+
+During and after the rollout, clear server sessions:
+- After the last old pod is gone, run `RECONNECT` on the PgBouncer admin
+  console (or restart PgBouncer). Server connections are re-opened clean.
+- Or, during the rollout, set `server_reset_query = RESET ALL` with
+  `server_reset_query_always = 1`. `RESET ALL` clears custom settings
+  without dropping prepared statements. Avoid `DISCARD ALL` with
+  `max_prepared_statements`. Remove the setting afterwards: it costs a
+  statement per transaction.
+- For direct connections, restarting the old pods closes their sessions.
+  Nothing else is needed.
+
+Frame's own pool ping and readiness queries run under
+`tenancy.WithProbeScope` (the sentinel tenant `__frame_infra_probe__`,
+which owns no rows). Secure modes therefore start up without request
+claims, and the probes are never granted data access.
 
 ### Wiring
 
@@ -196,8 +443,8 @@ ctx = tenancy.WithSystemPrincipal(ctx, tenancy.SystemPrincipal{
 2. Derived from `security.AuthenticationClaims` if present (allocates a fresh `*Claims` every call).
 3. `nil` if neither is bound.
 
-The Postgres tenancy provider's connection-acquire hook calls
-`ClaimsFromContext` on every connection acquired from the pool. For
+The Postgres tenancy provider calls `ClaimsFromContext` on every
+datastore operation. For
 high-throughput services, register `tenancy.NewClaimsInterceptor()`
 after your authentication interceptor so the derived claims are bound
 once per request:
@@ -210,7 +457,7 @@ server := connect.NewServer(
 ```
 
 Without the interceptor, requests with auth claims still work
-correctly — they just pay an extra allocation per connection acquire.
+correctly. They just pay an extra allocation per operation.
 
 ### Job workers: write-path tenancy
 

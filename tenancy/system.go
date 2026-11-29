@@ -46,3 +46,23 @@ func IsSystemPrincipal(ctx context.Context) bool {
 	_, ok := SystemPrincipalFromContext(ctx)
 	return ok
 }
+
+// ProbeTenantID is the sentinel tenant that infrastructure probes (pool
+// pings, readiness checks) are bound to. No row may ever carry it, so a
+// probe sees no tenant data in any SecurityMode.
+const ProbeTenantID = "__frame_infra_probe__"
+
+// WithProbeScope binds ctx to the sentinel ProbeTenantID so that Frame's
+// own connectivity and readiness queries can acquire connections in
+// Hybrid / FailClosed modes, which reject connections with no claims,
+// without being granted any data access.
+func WithProbeScope(ctx context.Context, reason string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return WithSystemPrincipal(ctx, SystemPrincipal{
+		ServiceName: "frame",
+		Reason:      reason,
+		TenantID:    ProbeTenantID,
+	})
+}

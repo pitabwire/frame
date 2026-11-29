@@ -1,0 +1,27 @@
+name: Tenancy scale
+
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      queries:
+        description: "Tenancy-bound statements per backend"
+        default: "1000000"
+
+jobs:
+  scale:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "stable"
+      - name: Million-query tenancy soak (direct, PgBouncer transaction, PgBouncer session)
+        run: make test-scale SCALE_QUERIES=${{ github.event.inputs.queries || '1000000' }}
+        env:
+          # CI runners are slower and noisier than the baseline machine.
+          FRAME_SCALE_TOLERANCE: "6"
+      - name: Binding benchmarks
+        run: make bench-tenancy

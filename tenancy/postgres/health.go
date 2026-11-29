@@ -6,6 +6,8 @@ import (
 	"fmt"
 
 	"gorm.io/gorm"
+
+	"github.com/pitabwire/frame/v3/tenancy"
 )
 
 // ArmingCheck verifies the database role used for application queries
@@ -34,18 +36,25 @@ func (c *ArmingCheck) CheckHealth() error {
 	if c == nil || c.DB == nil {
 		return errors.New("tenancy arming: no database accessor")
 	}
-	ctx := context.Background()
+	ctx := tenancy.WithProbeScope(context.Background(), "tenancy arming check")
 	db := c.DB(ctx)
 	if db == nil {
 		return errors.New("tenancy arming: no database session")
 	}
-	var super, bypass bool
-	row := db.WithContext(ctx).Raw(`
-		SELECT COALESCE(rolsuper, false), COALESCE(rolbypassrls, false)
-		FROM pg_roles WHERE rolname = current_user`).Row()
-	if err := row.Scan(&super, &bypass); err != nil {
-		return fmt.Errorf("tenancy arming: query role flags: %w", err)
+	var flags struct {
+		Super  bool
+		Bypass bool
 	}
+	res := db.WithContext(ctx).Raw(`
+		SELECT COALESCE(rolsuper, false) AS super, COALESCE(rolbypassrls, false) AS bypass
+		FROM pg_roles WHERE rolname = current_user`).Scan(&flags)
+	if res.Error != nil {
+		return fmt.Errorf("tenancy arming: query role flags: %w", res.Error)
+	}
+	if res.RowsAffected == 0 {
+		return errors.New("tenancy arming: current_user not found in pg_roles")
+	}
+	super, bypass := flags.Super, flags.Bypass
 	if super {
 		return errors.New("tenancy arming: current_user is superuser (bypasses RLS)")
 	}

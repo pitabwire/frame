@@ -17,6 +17,8 @@ import (
 )
 
 // JSONMap is a GORM-compatible map[string]any that stores JSONB/JSON in a DB.
+//
+//nolint:recvcheck // Value/GormValue need value receivers to be reachable from bound values; Scan/UnmarshalJSON must mutate.
 type JSONMap map[string]any
 
 // bufferPool is used to minimize allocations for decoding.
@@ -29,12 +31,21 @@ var bufferPool = sync.Pool{
 }
 
 // Value implements the driver.Valuer interface for database serialization.
-func (m *JSONMap) Value() (driver.Value, error) {
-	if m == nil || *m == nil {
+//
+// It has a value receiver so that it is reachable from the JSONMap value gorm
+// binds as a query argument; with a pointer receiver pgx sees a bare map it
+// cannot encode for an unknown parameter type. The JSON is returned as a
+// string so pgx sends it as text in every exec mode, letting the server
+// coerce it to the column's json/jsonb type.
+func (m JSONMap) Value() (driver.Value, error) {
+	if m == nil {
 		return nil, nil //nolint:nilnil //we don't need to error when there is nothing
 	}
-	// Avoid allocation by writing directly to JSON
-	return json.Marshal(*m)
+	b, err := json.Marshal(map[string]any(m))
+	if err != nil {
+		return nil, err
+	}
+	return string(b), nil
 }
 
 // Scan implements the sql.Scanner interface for database deserialization.
@@ -117,21 +128,25 @@ func (m *JSONMap) GormDBDataType(db *gorm.DB, _ *schema.Field) string {
 }
 
 // GormValue optimizes how values are rendered in SQL for specific dialects.
-func (m *JSONMap) GormValue(_ context.Context, db *gorm.DB) clause.Expr {
+//
+// Like Value, it uses a value receiver so gorm applies it to both JSONMap
+// and *JSONMap fields, and it binds the JSON as a string: a []byte argument
+// is encoded by pgx as bytea, which the server rejects as json input.
+func (m JSONMap) GormValue(_ context.Context, db *gorm.DB) clause.Expr {
 	if m == nil {
 		return clause.Expr{SQL: "?", Vars: []any{nil}}
 	}
 
-	data, err := json.Marshal(*m)
+	b, err := json.Marshal(map[string]any(m))
 	if err != nil {
 		return clause.Expr{SQL: "?", Vars: []any{nil}}
 	}
 
 	switch db.Dialector.Name() {
 	case dialectMySQL:
-		return gorm.Expr("CAST(? AS JSON)", data)
+		return gorm.Expr("CAST(? AS JSON)", string(b))
 	default:
-		return gorm.Expr("?", data)
+		return gorm.Expr("?", string(b))
 	}
 }
 

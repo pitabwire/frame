@@ -35,8 +35,14 @@ func (s *pool) createConnection(ctx context.Context, dsn string, poolOpts *Optio
 	gormDB, err := gorm.Open(dialector, &gorm.Config{
 		Logger:                 datastoreLogger(ctx, poolOpts.TraceConfig),
 		SkipDefaultTransaction: poolOpts.SkipDefaultTransaction,
-		PrepareStmt:            poolOpts.PreparedStatements,
-		CreateBatchSize:        poolOpts.InsertBatchSize,
+		// Statement caching is left to the driver (pgx caches per
+		// connection, see QueryExecMode). gorm's PrepareStmt keeps a
+		// pool-wide cache whose entries are prepared on whichever
+		// connection the pool hands out: under saturation a transaction
+		// holding a connection waits for an in-flight prepare that is
+		// itself waiting for a connection, deadlocking the pool.
+		PrepareStmt:     false,
+		CreateBatchSize: poolOpts.InsertBatchSize,
 		// gorm's own ping carries no context, so the tenancy acquire hook
 		// would see no claims and Hybrid / FailClosed would reject it.
 		DisableAutomaticPing: true,

@@ -77,13 +77,18 @@ func WithDatastoreConnectionWithOptions(name string, opts ...pool.Option) Option
 
 // datastoreOptsFromConfig reads datastore-related configuration from the service
 // and returns enriched pool options and whether migration should run.
+//
+// Settings from the configuration come first, so options passed to
+// WithDatastore override them. Connections are additive: the configured
+// DSNs are added after any passed explicitly.
 func datastoreOptsFromConfig(s *Service, opts []pool.Option) ([]pool.Option, bool) {
+	var cfgOpts []pool.Option
 	var connectionSlice []pool.Connection
 	doMigrate := false
 
 	traceCfg, ok := s.Config().(config.ConfigurationDatabaseTracing)
 	if ok {
-		opts = append(opts, pool.WithTraceConfig(traceCfg))
+		cfgOpts = append(cfgOpts, pool.WithTraceConfig(traceCfg))
 	}
 
 	cfg, ok := s.Config().(config.ConfigurationDatabase)
@@ -94,22 +99,26 @@ func datastoreOptsFromConfig(s *Service, opts []pool.Option) ([]pool.Option, boo
 		for _, replicaDBURL := range cfg.GetDatabaseReplicaHostURL() {
 			connectionSlice = append(connectionSlice, pool.Connection{DSN: replicaDBURL, ReadOnly: true})
 		}
+		cfgOpts = append(cfgOpts,
+			pool.WithPreferSimpleProtocol(cfg.PreferSimpleProtocol()),
+			pool.WithSkipDefaultTransaction(cfg.SkipDefaultTransaction()),
+		)
 		if cfg.GetMaxOpenConnections() > 0 {
-			opts = append(opts, pool.WithMaxOpen(cfg.GetMaxOpenConnections()))
+			cfgOpts = append(cfgOpts, pool.WithMaxOpen(cfg.GetMaxOpenConnections()))
 		}
 		// MaxIdle is intentionally not forwarded — the adapter forces idle=0
 		// for tenancy hook correctness. See pool.WithMaxIdle's doc comment.
 		if cfg.GetMaxConnectionLifeTimeInSeconds() > 0 {
-			opts = append(opts, pool.WithMaxLifetime(cfg.GetMaxConnectionLifeTimeInSeconds()))
+			cfgOpts = append(cfgOpts, pool.WithMaxLifetime(cfg.GetMaxConnectionLifeTimeInSeconds()))
 		}
 		doMigrate = cfg.DoDatabaseMigrate()
-		// Prepended so an explicit pool.WithPreferSimpleProtocol passed to
-		// WithDatastore still wins over the configuration.
-		opts = append([]pool.Option{pool.WithPreferSimpleProtocol(cfg.PreferSimpleProtocol())}, opts...)
 	}
 
-	opts = append(opts, pool.WithConnections(connectionSlice))
-	return opts, doMigrate
+	enriched := make([]pool.Option, 0, len(cfgOpts)+len(opts)+1)
+	enriched = append(enriched, cfgOpts...)
+	enriched = append(enriched, opts...)
+	enriched = append(enriched, pool.WithConnections(connectionSlice))
+	return enriched, doMigrate
 }
 
 // needMigrationPool is true when the process will run schema migrate steps:

@@ -175,8 +175,10 @@ var stmtSeq atomic.Uint64
 //
 // The binding is re-sent with every statement, including inside
 // transactions, so ROLLBACK TO SAVEPOINT (which discards a set_config made
-// inside the savepoint) can never leave a statement unbound. BeginTx sends
-// {BEGIN; binding} as one pipeline (one round trip).
+// inside the savepoint) can never leave a statement unbound. Transaction
+// control, and every statement of a failed transaction, is sent without
+// it (see sendUnbound). BeginTx sends {BEGIN; binding} as one pipeline
+// (one round trip).
 //
 // Results are requested in exactly the formats pgx stdlib requests and
 // converted with stdlib's own conversion code, so driver.Values are
@@ -244,6 +246,86 @@ func (c *bindingConn) bindingFor(ctx context.Context) (dialect.TransactionBindin
 		}
 	}
 	return b, nil
+}
+
+// unboundKind says whether and how a statement is sent without the binding.
+type unboundKind uint8
+
+const (
+	// sendBound: the statement is sent with the binding.
+	sendBound unboundKind = iota
+	// sendUnboundChecked: sent unbound, but the binding must still resolve
+	// and match the transaction's.
+	sendUnboundChecked
+	// sendUnboundUnchecked: sent unbound without consulting the binder.
+	sendUnboundUnchecked
+)
+
+// sendUnbound reports statements sent without the binding. Only a single
+// statement is ever sent unbound (see singleStatement):
+//
+//   - any statement of a failed transaction. Postgres then accepts only
+//     ROLLBACK, ROLLBACK TO SAVEPOINT and COMMIT (which rolls back), and
+//     rejects anything else, the binding included, with 25P02. A binding
+//     sent first would make the rollback itself fail. No statement can
+//     read or write rows in that state, so none needs binding;
+//   - argument-less transaction control (BEGIN, SAVEPOINT, RELEASE,
+//     COMMIT, ROLLBACK [TO], PREPARE TRANSACTION, ...), which reads and
+//     writes no rows.
+//
+// Text holding several statements keeps the bound path, which runs or
+// refuses them one by one (execMultiStatement); otherwise the statements
+// after a leading COMMIT or ROLLBACK TO would run unbound and unchecked.
+//
+// The binding is re-sent with every later statement, so ROLLBACK TO
+// SAVEPOINT discarding a set_config made after the savepoint never leaves
+// a statement unbound. Rollback forms never consult the binder, so a
+// transaction can always be rolled back; other transaction control must
+// still resolve a binding matching the transaction's.
+func (c *bindingConn) sendUnbound(query string, nargs int) unboundKind {
+	var kind unboundKind
+	switch {
+	case c.pgx().PgConn().TxStatus() == 'E':
+		kind = sendUnboundUnchecked
+	case nargs > 0:
+		return sendBound
+	default:
+		first, second := leadingKeywords(query)
+		switch {
+		case first == sqlRollback || first == "ABORT":
+			kind = sendUnboundUnchecked
+		case transactionControlKeywords(first, second):
+			kind = sendUnboundChecked
+		default:
+			return sendBound
+		}
+	}
+	if !c.singleStatement(query) {
+		return sendBound
+	}
+	return kind
+}
+
+// singleStatement reports whether query holds at most one statement.
+// Splitting is only sound with standard_conforming_strings=on; otherwise
+// any ';' counts as several statements.
+func (c *bindingConn) singleStatement(query string) bool {
+	if strings.IndexByte(query, ';') < 0 {
+		return true
+	}
+	if c.pgx().PgConn().ParameterStatus("standard_conforming_strings") != "on" {
+		return false
+	}
+	return len(splitStatements(query)) <= 1
+}
+
+// checkUnbound runs the binding check an unbound statement still needs.
+func (c *bindingConn) checkUnbound(ctx context.Context, kind unboundKind) error {
+	if kind != sendUnboundChecked {
+		return nil
+	}
+	_, err := c.bindingFor(ctx)
+	return err
 }
 
 func namedArgs(argsV []driver.NamedValue) []any {
@@ -319,6 +401,14 @@ func bindingError(err error) error {
 
 // ExecContext implements driver.ExecerContext.
 func (c *bindingConn) ExecContext(ctx context.Context, query string, argsV []driver.NamedValue) (driver.Result, error) {
+	if kind := c.sendUnbound(query, len(argsV)); kind != sendBound {
+		if err := c.checkUnbound(ctx, kind); err != nil {
+			return nil, err
+		}
+		res, err := c.Conn.ExecContext(ctx, query, argsV)
+		c.syncTxState()
+		return res, err
+	}
 	b, err := c.bindingFor(ctx)
 	if err != nil {
 		return nil, err
@@ -555,6 +645,12 @@ const endTransactionTimeout = 5 * time.Second
 
 // QueryContext implements driver.QueryerContext.
 func (c *bindingConn) QueryContext(ctx context.Context, query string, argsV []driver.NamedValue) (driver.Rows, error) {
+	if kind := c.sendUnbound(query, len(argsV)); kind != sendBound {
+		if err := c.checkUnbound(ctx, kind); err != nil {
+			return nil, err
+		}
+		return c.Conn.QueryContext(ctx, query, argsV)
+	}
 	b, err := c.bindingFor(ctx)
 	if err != nil {
 		return nil, err

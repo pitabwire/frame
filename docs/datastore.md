@@ -201,6 +201,19 @@ The binding is **re-sent with every statement**, inside transactions too.
 so re-sending means no statement can ever run unbound. It costs no round
 trips.
 
+**Transaction control is sent without the binding.** Argument-less
+`BEGIN`/`START`, `SAVEPOINT`, `RELEASE`, `COMMIT`/`END`,
+`ROLLBACK [TO SAVEPOINT]`/`ABORT`, `PREPARE TRANSACTION` and
+`COMMIT|ROLLBACK PREPARED` read and write no rows. In a failed transaction
+every statement is sent without it: Postgres then accepts only the
+rollback forms, and a binding sent first would itself fail with `25P02`
+before `ROLLBACK TO SAVEPOINT` could run. This is what lets a gorm nested
+`Transaction` whose inner statement failed roll back to its savepoint and
+the outer transaction carry on, still bound
+(`TestNestedTransactionRollbackAfterFailedStatement`). Rollback forms never
+consult the binder, so a transaction can always be rolled back; the other
+forms still require a binding that matches the transaction's.
+
 Results are requested in exactly the formats pgx stdlib requests and
 converted with stdlib's own code. `database/sql` therefore returns
 identical values for every type and every `default_query_exec_mode`

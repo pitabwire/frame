@@ -195,7 +195,12 @@ func isProcedureCall(stmt string) bool {
 // characteristics of the current or later transactions and are not
 // transaction control.
 func isTransactionControl(stmt string) bool {
-	first, second := leadingKeywords(stmt)
+	return transactionControlKeywords(leadingKeywords(stmt))
+}
+
+// transactionControlKeywords reports whether a statement's two leading
+// keywords (see leadingKeywords) make it transaction control.
+func transactionControlKeywords(first, second string) bool {
 	switch first {
 	case "BEGIN", "START", sqlCommit, "END", sqlRollback, "ABORT", "SAVEPOINT", "RELEASE":
 		return true

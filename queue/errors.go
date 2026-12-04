@@ -6,9 +6,11 @@ import "errors"
 var (
 	// ErrNotRetryable indicates permanent business failure. Maps to HTTP 422.
 	// Cloud Tasks still retries non-2xx until maxAttempts — ops must configure DLQ.
+	// A pulled message whose handler fails with it is acked, not redelivered.
 	ErrNotRetryable = errors.New("queue: not retryable")
 
 	// ErrDecode indicates malformed inbound payload / protocol decode failure. Maps to 400.
+	// A pulled message whose handler fails with it is acked, not redelivered.
 	ErrDecode = errors.New("queue: decode failed")
 
 	// ErrTooLarge indicates the request body exceeded the configured limit. Maps to 413.
@@ -24,3 +26,10 @@ var (
 	// not initialised or has been stopped. Maps to 503 so the pusher retries.
 	ErrSubscriberNotRunning = errors.New("queue: subscriber is not running")
 )
+
+// IsTerminal reports whether err marks a delivery that can never succeed
+// (ErrNotRetryable or ErrDecode, possibly wrapped), so the message must not be
+// handed back for redelivery.
+func IsTerminal(err error) bool {
+	return errors.Is(err, ErrNotRetryable) || errors.Is(err, ErrDecode)
+}

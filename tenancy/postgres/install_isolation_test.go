@@ -8,12 +8,11 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
-
 	"github.com/pitabwire/frame/v3/frametests/definition"
 	"github.com/pitabwire/frame/v3/tenancy"
 	tenpg "github.com/pitabwire/frame/v3/tenancy/postgres"
+	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 // Another PERMISSIVE policy on an enrolled table is OR'd with Frame's and

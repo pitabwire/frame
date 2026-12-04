@@ -4,10 +4,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/require"
-
 	"github.com/pitabwire/frame/v3/config"
 	"github.com/pitabwire/frame/v3/datastore/pool"
+	"github.com/stretchr/testify/require"
 )
 
 // slowTrace is a tracing config distinct from the service configuration.

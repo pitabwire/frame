@@ -5,12 +5,11 @@ import (
 	"net/url"
 	"testing"
 
-	"github.com/stretchr/testify/suite"
-
 	"github.com/pitabwire/frame/v3/frametests"
 	"github.com/pitabwire/frame/v3/frametests/definition"
 	"github.com/pitabwire/frame/v3/frametests/deps/testpostgres"
 	"github.com/pitabwire/frame/v3/frametests/rlstest"
+	"github.com/stretchr/testify/suite"
 )
 
 // DefaultCredentialsSuite runs testpostgres.New(), whose default password

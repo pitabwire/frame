@@ -6,12 +6,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/require"
-	"gocloud.dev/pubsub"
-
 	"github.com/pitabwire/frame/v3"
 	"github.com/pitabwire/frame/v3/frametests"
 	"github.com/pitabwire/frame/v3/frametests/definition"
+	"github.com/stretchr/testify/require"
+	"gocloud.dev/pubsub"
 )
 
 const closeDrainAckWait = time.Second

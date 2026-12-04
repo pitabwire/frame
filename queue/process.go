@@ -121,6 +121,20 @@ func (s *subscriber) runPulledMessage(ctx context.Context, msg *pubsub.Message) 
 
 	err = s.processDelivery(ctx, msg.Metadata, msg.Body)
 	if err != nil {
+		if IsTerminal(err) {
+			// Redelivery cannot succeed, and a broker without MaxDeliver (or one that
+			// redelivers a Nack at once) would hand the message back forever. Ack it to
+			// end its deliveries; the handler owns recording the failure.
+			util.Log(ctx).
+				WithField("name", s.reference).
+				WithField("function", "runPulledMessage").
+				WithField("url", data.RedactURL(s.url)).
+				WithField("message_id", msg.LoggableID).
+				WithError(err).
+				Error("message failed permanently; acked so it is not redelivered")
+			msg.Ack()
+			return err
+		}
 		nackIfSupported(msg)
 		return err
 	}

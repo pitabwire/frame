@@ -8,13 +8,12 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
-
 	"github.com/pitabwire/frame/v3/datastore/dialect"
 	dialectpg "github.com/pitabwire/frame/v3/datastore/dialect/postgres"
 	"github.com/pitabwire/frame/v3/tenancy"
 	tenpg "github.com/pitabwire/frame/v3/tenancy/postgres"
+	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 // The migration lock must exclude a second migrator and be fully released

@@ -112,3 +112,33 @@ func TestEventQueueHandler_UnregisteredStrictEventIsRetryable(t *testing.T) {
 	require.ErrorIs(t, err, ErrUnregisteredEvent)
 	require.False(t, queue.IsTerminal(err))
 }
+
+type nonPointerPayloadEvent struct{ stubEvent }
+
+func (*nonPointerPayloadEvent) PayloadType() any { return recordPayload{} }
+
+// A misdeclared PayloadType is a code bug a deploy fixes: the delivery stays
+// retryable instead of being dropped as undecodable.
+func TestEventQueueHandler_PayloadTypeBugIsRetryable(t *testing.T) {
+	mgr := NewManager(t.Context(), nil, nil)
+	mgr.Add(&nonPointerPayloadEvent{})
+
+	err := mgr.Handler().Handle(t.Context(), map[string]string{EventHeaderName: "stub.event"}, []byte(`{"id":"a"}`))
+
+	require.Error(t, err)
+	require.False(t, queue.IsTerminal(err))
+}
+
+// A Validate failure caused by cancellation (shutdown) did not judge the payload,
+// so the delivery stays retryable.
+func TestEventQueueHandler_CancelledValidateIsRetryable(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	mgr := NewManager(ctx, nil, nil)
+	mgr.Add(&stubEvent{validateErr: context.Canceled})
+
+	err := mgr.Handler().Handle(ctx, map[string]string{EventHeaderName: "stub.event"}, []byte(`{"id":"a"}`))
+
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, queue.IsTerminal(err))
+}

@@ -85,12 +85,24 @@ func (eq *eventQueueHandler) Handle(ctx context.Context, header map[string]strin
 
 	err = internal.Unmarshal(payload, payloadTemplate)
 	if err != nil {
+		if internal.IsHolderError(err) {
+			// PayloadType is misdeclared: a code bug a deploy fixes, so keep the
+			// delivery for the fixed release instead of dropping it.
+			util.Log(ctx).WithError(err).WithField("event", eventName).
+				Error("Event payload type is not a usable pointer")
+			return fmt.Errorf("event %q: payload type: %w", eventName, err)
+		}
 		return terminal(ctx, header, eventName, terminalReasonDecode,
 			fmt.Errorf("event %q: unmarshal payload: %w: %w", eventName, queue.ErrDecode, err))
 	}
 
 	err = eventHandler.Validate(ctx, payloadTemplate)
 	if err != nil {
+		if ctx.Err() != nil {
+			// Cancelled mid-Validate (shutdown): the payload was not judged, so
+			// keep the delivery retryable.
+			return fmt.Errorf("event %q: validate payload: %w", eventName, err)
+		}
 		if !queue.IsTerminal(err) {
 			err = fmt.Errorf("%w: %w", queue.ErrNotRetryable, err)
 		}

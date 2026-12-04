@@ -10,12 +10,11 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
-
 	"github.com/pitabwire/frame/v3/data"
 	"github.com/pitabwire/frame/v3/frametests/definition"
 	"github.com/pitabwire/frame/v3/tenancy"
+	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 // reinstallBudget bounds an Install that must not wait on any table lock.

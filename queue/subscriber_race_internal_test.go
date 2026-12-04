@@ -9,9 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/require"
-
 	"github.com/pitabwire/frame/v3/workerpool"
+	"github.com/stretchr/testify/require"
 )
 
 const listenerSettleTimeout = 2 * time.Second

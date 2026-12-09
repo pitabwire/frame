@@ -850,6 +850,9 @@ func (c *ConfigurationDefault) ValidateOAuth2Configuration() error {
 	return nil
 }
 func (c *ConfigurationDefault) GetOauth2WellKnownOIDC() string {
+	// The well-known path is operator configuration (a multi-segment path such as
+	// /.well-known/openid-configuration), not request input, so it is joined unescaped.
+	//nolint:gosec // G125: operator-configured path, not user input
 	res, _ := url.JoinPath(c.GetOauth2ServiceURI(), c.Oauth2WellKnownOIDCPath)
 	return res
 }

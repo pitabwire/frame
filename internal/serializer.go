@@ -14,6 +14,12 @@ var (
 	errNonPointerOrNil = errors.New("holder must be a non-nil pointer")
 )
 
+// IsHolderError reports whether err from Unmarshal means the holder itself is
+// unusable (nil or not a pointer): a programming error, not a bad payload.
+func IsHolderError(err error) bool {
+	return errors.Is(err, errNilHolder) || errors.Is(err, errNonPointerOrNil)
+}
+
 // Marshal marshals payload into bytes with zero-allocation fast paths.
 func Marshal(payload any) ([]byte, error) {
 	if payload == nil {

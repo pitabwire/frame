@@ -8,9 +8,11 @@ import (
 
 	"github.com/pitabwire/frame/v3/client"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Not parallel: swaps the global tracer provider used by otelhttp.
@@ -50,4 +52,40 @@ func TestHTTPClientSpans_RedactQueryCredentialsInURLFull(t *testing.T) {
 	for _, secret := range []string{"span-at-secret", "span-sig-secret", "span-sig2"} {
 		require.NotContains(t, urlFull, secret)
 	}
+}
+
+// A transport the caller already instrumented with otelhttp.NewTransport is used
+// as-is: one client span per request, not two.
+func TestHTTPClientSpans_PreInstrumentedTransportIsNotWrappedAgain(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	previous := otel.GetTracerProvider()
+	otel.SetTracerProvider(tp)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(previous)
+		_ = tp.Shutdown(context.Background())
+	})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(srv.Close)
+
+	httpClient := client.NewHTTPClient(t.Context(),
+		client.WithHTTPNoAuth(),
+		client.WithHTTPTransport(otelhttp.NewTransport(http.DefaultTransport.(*http.Transport).Clone())),
+	)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/ping", nil)
+	require.NoError(t, err)
+	resp, err := httpClient.Do(req)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+
+	var clientSpans int
+	for _, span := range recorder.Ended() {
+		if span.SpanKind() == trace.SpanKindClient {
+			clientSpans++
+		}
+	}
+	require.Equal(t, 1, clientSpans, "a pre-instrumented transport must not be wrapped again")
 }

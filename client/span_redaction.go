@@ -13,7 +13,7 @@ import (
 // the full request URL on client spans.
 const urlFullKey = attribute.Key("url.full")
 
-// spanURLRedactingTransport sits directly inside otelhttp.Transport. otelhttp
+// spanURLRedactingTransport sits directly inside the otelhttp transport. otelhttp
 // strips userinfo from url.full but keeps the query string, which routinely
 // carries credentials (access_token, presigned-URL signatures, ...). By the
 // time this transport runs otelhttp has started the span and recorded

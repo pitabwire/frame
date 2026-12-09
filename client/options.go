@@ -137,7 +137,7 @@ func WithHTTPTimeout(timeout time.Duration) HTTPOption {
 //
 // Frame wraps the transport in otelhttp and redacts credential query
 // parameters from the url.full span attribute. If transport is already an
-// *otelhttp.Transport, Frame uses it as-is and cannot insert that
+// otelhttp transport (from otelhttp.NewTransport), Frame uses it as-is and cannot insert that
 // redaction: build it as otelhttp.NewTransport(yourInner) yourself only if
 // your URLs never carry secrets in the query string, or pass the inner
 // transport and let Frame add otelhttp.
@@ -278,7 +278,7 @@ func newHTTPClient(ctx context.Context, opts ...HTTPOption) (*http.Client, error
 		return newErrorHTTPClient(cfg, err), err
 	}
 
-	if _, ok := base.(*otelhttp.Transport); !ok {
+	if !isOTelHTTPTransport(base) {
 		base = otelhttp.NewTransport(spanURLRedactingTransport{inner: base})
 	}
 

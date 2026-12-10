@@ -28,6 +28,15 @@ import (
 // method_permissions (50000) exactly as the real extensions are laid out.
 func testAdminService(t *testing.T, withAdmin bool) protoreflect.ServiceDescriptor {
 	t.Helper()
+	return testAdminServiceWith(t, withAdmin, "service_widgets", "service_widgets")
+}
+
+// testAdminServiceWith lets callers choose the manifest service and the
+// service_permissions namespace (either may be empty).
+func testAdminServiceWith(
+	t *testing.T, withAdmin bool, manifestService, permNamespace string,
+) protoreflect.ServiceDescriptor {
+	t.Helper()
 
 	str := descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum()
 	msg := descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum()
@@ -85,12 +94,12 @@ func testAdminService(t *testing.T, withAdmin bool) protoreflect.ServiceDescript
 	msgs := defsFile.Messages()
 
 	svcPerms := dynamicpb.NewMessage(msgs.ByName("ServicePermissions"))
-	svcPerms.Set(svcPerms.Descriptor().Fields().ByName("namespace"), protoreflect.ValueOfString("service_widgets"))
+	svcPerms.Set(svcPerms.Descriptor().Fields().ByName("namespace"), protoreflect.ValueOfString(permNamespace))
 
 	manifest := dynamicpb.NewMessage(msgs.ByName("AdminManifest"))
 	mf := manifest.Descriptor().Fields()
 	manifest.Set(mf.ByName("schema_version"), protoreflect.ValueOfUint32(1))
-	manifest.Set(mf.ByName("service"), protoreflect.ValueOfString("service_widgets"))
+	manifest.Set(mf.ByName("service"), protoreflect.ValueOfString(manifestService))
 	manifest.Set(mf.ByName("audience_path"), protoreflect.ValueOfString("/widgets"))
 	wiz := dynamicpb.NewMessage(msgs.ByName("Wizard"))
 	wiz.Set(wiz.Descriptor().Fields().ByName("id"), protoreflect.ValueOfString("branding"))
@@ -412,3 +421,63 @@ func (l *roleBindingList) AppendMutable() protoreflect.Value { panic("read only"
 func (l *roleBindingList) Truncate(int)                      { panic("read only") }
 func (l *roleBindingList) NewElement() protoreflect.Value    { panic("read only") }
 func (l *roleBindingList) IsValid() bool                     { return true }
+
+func TestAdminRegistrationURL_TrailingSlash(t *testing.T) {
+	t.Setenv(AdminRegistrationURLEnvVar, "")
+	t.Setenv(ManifestRegistrationURLEnvVar, "https://t/_internal/register/permissions/")
+	require.Equal(t, "https://t/_internal/register/admin", adminRegistrationURL())
+}
+
+func TestWithAdminRegistration_RunsAfterPermissionsRegardlessOfOptionOrder(t *testing.T) {
+	srv, _ := adminTestServer(t, 0)
+	t.Setenv(AdminRegistrationURLEnvVar, srv.URL+"/admin")
+	t.Setenv(ManifestRegistrationURLEnvVar, srv.URL+"/permissions")
+	ctx, svc := adminTestService(t, srv.URL+"/token")
+
+	var order []string
+	svc.Setup().RegisterFunc(setup.NameMigrate, func(context.Context) error {
+		order = append(order, setup.NameMigrate)
+		return nil
+	})
+	sd := testAdminService(t, true)
+	WithAdminRegistration(sd)(ctx, svc)
+	WithPermissionRegistration(sd)(ctx, svc)
+	// Observe order through the registered step names the registry will run.
+	require.Equal(t, []string{setup.NameMigrate, setup.NameAdmin, setup.NamePermissions}, svc.Setup().Names())
+
+	var ran []string
+	for _, name := range []string{setup.NameAdmin, setup.NamePermissions} {
+		step, _ := svc.Setup().Get(name)
+		svc.Setup().RegisterFunc(name, func(c context.Context) error {
+			ran = append(ran, name)
+			return step.Run(c)
+		})
+	}
+	require.NoError(t, svc.RunSetup(ctx))
+	require.Equal(t, []string{setup.NamePermissions, setup.NameAdmin}, ran, "admin must run after permissions")
+}
+
+func TestWithAdminRegistration_ErrorsWhenServiceNameUnknown(t *testing.T) {
+	srv, got := adminTestServer(t, 0)
+	t.Setenv(AdminRegistrationURLEnvVar, srv.URL+"/admin")
+	ctx, svc := adminTestService(t, srv.URL+"/token")
+
+	WithAdminRegistration(testAdminServiceWith(t, true, "", ""))(ctx, svc)
+	step, _ := svc.Setup().Get(setup.NameAdmin)
+	require.ErrorIs(t, step.Run(ctx), errAdminServiceUnset)
+	require.Empty(t, got(), "nothing may be posted with an empty service")
+}
+
+func TestWithAdminRegistration_PublishesOthersThenReturnsFirstError(t *testing.T) {
+	srv, got := adminTestServer(t, 0)
+	t.Setenv(AdminRegistrationURLEnvVar, srv.URL+"/admin")
+	ctx, svc := adminTestService(t, srv.URL+"/token")
+
+	WithAdminRegistration(
+		testAdminServiceWith(t, true, "", ""),
+		testAdminService(t, true),
+	)(ctx, svc)
+	step, _ := svc.Setup().Get(setup.NameAdmin)
+	require.ErrorIs(t, step.Run(ctx), errAdminServiceUnset)
+	require.Len(t, got(), 1, "the valid descriptor is still published")
+}

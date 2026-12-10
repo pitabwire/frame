@@ -196,8 +196,9 @@ Services that expose configuration wizards declare them in proto with the
 `common.v1.admin_manifest` service option (next to `service_permissions`).
 `frame.WithAdminRegistration(sd...)` publishes them in the setup plan, on the
 setup path only, as the step `admin` (`setup.NameAdmin`). Wire it after
-`WithPermissionRegistration`: tenancy validates that every manifest procedure
-already has a registered permission, so `admin` must run after `permissions`.
+`WithPermissionRegistration`; the registry enforces `admin` after `permissions`
+(`Registry.RunAfter`) whatever order the options are applied in, because tenancy
+validates that every manifest procedure already has a registered permission.
 
 ```go
 if frame.ShouldRunSetup(&cfg) {

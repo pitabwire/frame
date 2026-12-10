@@ -3,6 +3,7 @@ package frame
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -42,6 +43,9 @@ const (
 	adminRegistrationSuffix                          = "/admin"
 )
 
+var errAdminServiceUnset = errors.New(
+	"admin manifest has no service and the descriptor has no service_permissions namespace")
+
 // WithAdminRegistration registers a setup.Step named setup.NameAdmin that
 // publishes the admin manifest(s) declared on the given service descriptors via
 // the common.v1.admin_manifest service option.
@@ -65,12 +69,18 @@ const (
 // uses the service's authenticated HTTP client with the same retry schedule
 // and fail-closed behaviour as permission manifests.
 //
-// Register it after WithPermissionRegistration: the admin step must run after
-// the permissions step.
+// The admin step always runs after the permissions step, whatever order the
+// options are applied in.
 func WithAdminRegistration(sds ...protoreflect.ServiceDescriptor) Option {
 	return func(_ context.Context, s *Service) {
 		registrationURL := adminRegistrationURL()
 		if registrationURL == "" {
+			if permURL := os.Getenv(ManifestRegistrationURLEnvVar); permURL != "" &&
+				os.Getenv(AdminRegistrationURLEnvVar) == "" {
+				util.Log(context.Background()).WithField("url_env", ManifestRegistrationURLEnvVar).
+					Warn("admin registration skipped: " + ManifestRegistrationURLEnvVar +
+						" does not end in /permissions; set " + AdminRegistrationURLEnvVar)
+			}
 			return
 		}
 		for _, sd := range sds {
@@ -81,6 +91,9 @@ func WithAdminRegistration(sds ...protoreflect.ServiceDescriptor) Option {
 		if len(s.adminManifestSDs) == 0 {
 			return
 		}
+		// Tenancy rejects an admin manifest whose namespace has no registered
+		// permissions, so admin always runs after permissions.
+		s.Setup().RunAfter(setup.NameAdmin, setup.NamePermissions)
 		s.Setup().Register(setup.Func{
 			StepName: setup.NameAdmin,
 			Fn: func(ctx context.Context) error {
@@ -101,32 +114,44 @@ func adminRegistrationURL() string {
 		return ""
 	}
 	parsed, err := url.Parse(permURL)
-	if err != nil || !strings.HasSuffix(parsed.Path, permissionsPathSuffix) {
+	if err != nil {
 		return ""
 	}
-	parsed.Path = strings.TrimSuffix(parsed.Path, permissionsPathSuffix) + adminRegistrationSuffix
+	path := strings.TrimRight(parsed.Path, "/")
+	if !strings.HasSuffix(path, permissionsPathSuffix) {
+		return ""
+	}
+	parsed.Path = strings.TrimSuffix(path, permissionsPathSuffix) + adminRegistrationSuffix
 	if parsed.RawPath != "" {
-		parsed.RawPath = strings.TrimSuffix(parsed.RawPath, permissionsPathSuffix) + adminRegistrationSuffix
+		raw := strings.TrimRight(parsed.RawPath, "/")
+		parsed.RawPath = strings.TrimSuffix(raw, permissionsPathSuffix) + adminRegistrationSuffix
 	}
 	return parsed.String()
 }
 
 func (s *Service) publishAllAdminManifests(ctx context.Context, registrationURL string) error {
+	var firstErr error
 	published := 0
 	for _, sd := range s.adminManifestSDs {
 		body, name, err := buildAdminRegistration(sd)
+		if err == nil && body != nil {
+			err = publishWithRetrySync(ctx, s, registrationURL, adminRegistrationLabel, name, body)
+		}
 		if err != nil {
-			return fmt.Errorf("build admin manifest for %s: %w", sd.FullName(), err)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("admin manifest for %s: %w", sd.FullName(), err)
+			}
+			continue
 		}
 		if body == nil {
 			util.Log(ctx).WithField("service", string(sd.FullName())).
 				Warn("setup admin: no admin_manifest extension on descriptor; skipping")
 			continue
 		}
-		if err = publishWithRetrySync(ctx, s, registrationURL, adminRegistrationLabel, name, body); err != nil {
-			return err
-		}
 		published++
+	}
+	if firstErr != nil {
+		return firstErr
 	}
 	if published == 0 {
 		util.Log(ctx).Warn("setup admin: no manifests published (all descriptors lacked admin_manifest)")
@@ -159,6 +184,10 @@ func buildAdminRegistration(sd protoreflect.ServiceDescriptor) (map[string]any, 
 				name = pm.Get(f).String()
 			}
 		}
+	}
+
+	if name == "" {
+		return nil, "", errAdminServiceUnset
 	}
 
 	return map[string]any{

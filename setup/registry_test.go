@@ -131,3 +131,52 @@ func TestSelect(t *testing.T) {
 		require.Nil(t, sel.Names)
 	})
 }
+
+func TestRegistryRunAfter(t *testing.T) {
+	t.Parallel()
+
+	newReg := func(order *[]string, names ...string) *setup.Registry {
+		reg := setup.NewRegistry()
+		for _, n := range names {
+			reg.RegisterFunc(n, func(context.Context) error {
+				*order = append(*order, n)
+				return nil
+			})
+		}
+		reg.RunAfter("admin", "permissions")
+		return reg
+	}
+
+	t.Run("registered before dependency", func(t *testing.T) {
+		t.Parallel()
+		var order []string
+		reg := newReg(&order, "migrate", "admin", "permissions", "verify")
+		require.NoError(t, reg.RunAll(context.Background()))
+		require.Equal(t, []string{"migrate", "permissions", "admin", "verify"}, order)
+	})
+
+	t.Run("explicit names", func(t *testing.T) {
+		t.Parallel()
+		var order []string
+		reg := newReg(&order, "migrate", "permissions", "admin")
+		require.NoError(t, reg.Run(context.Background(), "admin", "migrate", "permissions"))
+		require.Equal(t, []string{"migrate", "permissions", "admin"}, order)
+	})
+
+	t.Run("dependency not selected is not pulled in", func(t *testing.T) {
+		t.Parallel()
+		var order []string
+		reg := newReg(&order, "migrate", "permissions", "admin")
+		require.NoError(t, reg.Run(context.Background(), "admin", "migrate"))
+		require.Equal(t, []string{"admin", "migrate"}, order)
+	})
+
+	t.Run("cycle terminates", func(t *testing.T) {
+		t.Parallel()
+		var order []string
+		reg := newReg(&order, "permissions", "admin")
+		reg.RunAfter("permissions", "admin")
+		require.NoError(t, reg.RunAll(context.Background()))
+		require.Len(t, order, 2)
+	})
+}

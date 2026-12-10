@@ -34,6 +34,12 @@ const (
 	// permission manifest (e.g. to tenancy).
 	NamePermissions = "permissions"
 
+	// NameAdmin is the conventional name for publishing a service admin
+	// manifest (wizards for the platform admin). It must run after
+	// NamePermissions: tenancy rejects manifests whose procedures have no
+	// registered permission.
+	NameAdmin = "admin"
+
 	// NameBootstrap is the conventional name for root/bot/seed work that
 	// must run once after migrate and before traffic.
 	NameBootstrap = "bootstrap"

@@ -12,6 +12,7 @@ import (
 const (
 	SetupTaskMigrate     = setup.NameMigrate
 	SetupTaskPermissions = setup.NamePermissions
+	SetupTaskAdmin       = setup.NameAdmin
 	SetupTaskBootstrap   = setup.NameBootstrap
 	SetupTaskVerify      = setup.NameVerify
 )
@@ -160,6 +161,7 @@ func (s *Service) RunSetupForProcess(ctx context.Context, cfg any) error {
 		setup.NameMigrate,
 		setup.NameBootstrap,
 		setup.NamePermissions,
+		setup.NameAdmin,
 		setup.NameVerify,
 	}
 	var names []string

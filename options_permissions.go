@@ -204,7 +204,7 @@ func extractRoleBindings(list protoreflect.List) map[string][]string {
 
 // standardRoleName converts a StandardRole enum value to its lowercase name.
 // Matches the enum in common/v1/permissions.proto:
-// 0=UNSPECIFIED, 1=OWNER, 2=ADMIN, 3=OPERATOR, 4=VIEWER, 5=MEMBER, 6=SERVICE.
+// 0=UNSPECIFIED, 1=OWNER, 2=ADMIN, 3=OPERATOR, 4=VIEWER, 5=MEMBER, 6=SERVICE, 7=MODERATOR.
 var standardRoleNames = map[int32]string{ //nolint:gochecknoglobals // enum mapping
 	1: "owner",
 	2: "admin",
@@ -212,6 +212,7 @@ var standardRoleNames = map[int32]string{ //nolint:gochecknoglobals // enum mapp
 	4: "viewer",
 	5: "member",
 	6: "service",
+	7: "moderator",
 }
 
 func standardRoleName(v int32) string {
@@ -225,23 +226,34 @@ var permissionRegistrationDelays = []time.Duration{ //nolint:gochecknoglobals //
 
 // publishManifestWithRetrySync is the setup-job path: bounded backoff, fail-closed.
 func publishManifestWithRetrySync(ctx context.Context, svc *Service, registrationURL string, manifest any) error {
+	return publishWithRetrySync(ctx, svc, registrationURL, "permission manifest", manifestNamespace(manifest), manifest)
+}
+
+// publishWithRetrySync POSTs body to registrationURL with the shared backoff
+// schedule. label ("permission manifest", "admin manifest") and name only
+// shape logs and errors. Fail-closed once retries are exhausted.
+func publishWithRetrySync(
+	ctx context.Context,
+	svc *Service,
+	registrationURL, label, name string,
+	body any,
+) error {
 	logger := util.Log(ctx)
-	namespace := manifestNamespace(manifest)
 
 	for attempt := range permissionRegistrationDelays {
-		err := publishManifest(ctx, svc, registrationURL, manifest)
+		err := postRegistration(ctx, svc, registrationURL, label, name, body)
 		if err == nil {
 			if attempt > 0 {
-				logger.WithField("namespace", namespace).WithField("attempts", attempt+1).
-					Info("permission manifest registered after retries")
+				logger.WithField("namespace", name).WithField("attempts", attempt+1).
+					Info(label + " registered after retries")
 			}
 			return nil
 		}
-		if done := waitPermissionRetry(ctx, logger, namespace, err, attempt); done != nil {
+		if done := waitRegistrationRetry(ctx, logger, label, name, err, attempt); done != nil {
 			return done
 		}
 	}
-	return fmt.Errorf("permission manifest registration failed for %s after retries", namespace)
+	return fmt.Errorf("%s registration failed for %s after retries", label, name)
 }
 
 func manifestNamespace(manifest any) string {
@@ -253,57 +265,49 @@ func manifestNamespace(manifest any) string {
 	return ns
 }
 
-// waitPermissionRetry sleeps for the next backoff slot. Returns a non-nil error
+// waitRegistrationRetry sleeps for the next backoff slot. Returns a non-nil error
 // when the caller should stop (context cancelled or retries exhausted).
-func waitPermissionRetry(
+func waitRegistrationRetry(
 	ctx context.Context,
 	logger *util.LogEntry,
-	namespace string,
+	label, name string,
 	err error,
 	attempt int,
 ) error {
 	if ctx.Err() != nil {
-		logger.WithError(err).WithField("namespace", namespace).
-			Warn("permission manifest registration abandoned: context cancelled")
-		return fmt.Errorf("permission manifest registration cancelled for %s: %w", namespace, err)
+		logger.WithError(err).WithField("namespace", name).
+			Warn(label + " registration abandoned: context cancelled")
+		return fmt.Errorf("%s registration cancelled for %s: %w", label, name, err)
 	}
 	if attempt >= len(permissionRegistrationDelays)-1 {
-		logger.WithError(err).WithField("namespace", namespace).
-			Error("permission manifest registration failed after retries")
-		return fmt.Errorf("permission manifest registration failed for %s: %w", namespace, err)
+		logger.WithError(err).WithField("namespace", name).
+			Error(label + " registration failed after retries")
+		return fmt.Errorf("%s registration failed for %s: %w", label, name, err)
 	}
 	delay := permissionRegistrationDelays[attempt]
-	logger.WithError(err).WithField("namespace", namespace).
+	logger.WithError(err).WithField("namespace", name).
 		WithField("retry_in", delay.String()).
-		Warn("permission manifest registration failed, retrying")
+		Warn(label + " registration failed, retrying")
 
 	t := time.NewTimer(delay)
 	defer t.Stop()
 	select {
 	case <-ctx.Done():
-		return fmt.Errorf("permission manifest registration cancelled for %s: %w", namespace, err)
+		return fmt.Errorf("%s registration cancelled for %s: %w", label, name, err)
 	case <-t.C:
 		return nil
 	}
 }
 
-// publishManifest registers the permission manifest using the service's
-// internal HTTP client. Returns an error if registration fails — used by
-// publishManifestWithRetry.
-func publishManifest(ctx context.Context, svc *Service, registrationURL string, manifest any) error {
-	logger := util.Log(ctx)
-
-	namespace := ""
-	if m, ok := manifest.(map[string]any); ok {
-		namespace, _ = m["namespace"].(string)
-	}
-
-	// Pass the manifest directly — Invoke marshals JSON internally. Passing a
+// postRegistration posts one registration body using the service's internal
+// (authenticated) HTTP client. Returns an error if registration fails.
+func postRegistration(ctx context.Context, svc *Service, registrationURL, label, name string, body any) error {
+	// Pass the body directly — Invoke marshals JSON internally. Passing a
 	// pre-marshalled []byte would be re-marshalled, producing a base64-encoded
 	// string that the tenancy registration endpoint cannot decode.
-	resp, err := svc.HTTPClientManager().Invoke(ctx, http.MethodPost, registrationURL, manifest, nil)
+	resp, err := svc.HTTPClientManager().Invoke(ctx, http.MethodPost, registrationURL, body, nil)
 	if err != nil {
-		return fmt.Errorf("permission manifest registration request failed for %s: %w", namespace, err)
+		return fmt.Errorf("%s registration request failed for %s: %w", label, name, err)
 	}
 
 	if resp.Body != nil {
@@ -311,10 +315,10 @@ func publishManifest(ctx context.Context, svc *Service, registrationURL string, 
 	}
 
 	if resp.StatusCode >= http.StatusMultipleChoices {
-		return fmt.Errorf("permission manifest registration for %s returned status %d", namespace, resp.StatusCode)
+		return fmt.Errorf("%s registration for %s returned status %d", label, name, resp.StatusCode)
 	}
 
-	logger.WithField("namespace", namespace).Debug("permission manifest registered")
+	util.Log(ctx).WithField("namespace", name).Debug(label + " registered")
 	return nil
 }
 

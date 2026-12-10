@@ -76,6 +76,7 @@ if sel.Active {
 | `WithSetupStep` / `WithSetupFunc` | Register abstract steps |
 | `WithSetupTask` | Step that needs `*Service` |
 | `WithPermissionRegistration(sd)` | Registers **only** the `permissions` setup Step (no PreStart) |
+| `WithAdminRegistration(sd...)` | Registers **only** the `admin` setup Step: publishes the `common.v1.admin_manifest` service option to tenancy |
 | `ShouldRunSetup(cfg)` | Setup mode **or** legacy migrate |
 | `RunSetupForProcess(ctx, cfg)` | Runs plan for this process then caller exits |
 | `IsSetupMode` / `SetupSelection` | Config/argv selection |
@@ -87,6 +88,7 @@ if sel.Active {
 | `DO_SETUP` | Force setup mode |
 | `FRAME_SETUP_TASKS` | CSV step list |
 | `PERMISSIONS_REGISTRATION_URL` | Required on the **setup Job** for permissions |
+| `ADMIN_REGISTRATION_URL` | Admin manifest endpoint. Unset: derived from `PERMISSIONS_REGISTRATION_URL` by replacing the trailing `/permissions` with `/admin` |
 | `PERMISSIONS_REGISTER_ON_START` | **Deprecated / ignored** |
 
 ---
@@ -185,3 +187,40 @@ frame.ShouldRunSetup               setup job OR legacy migrate
 frame.RunSetupForProcess           execute plan for this process
 frame.WithPermissionRegistration   permissions Step only (no PreStart)
 ```
+
+---
+
+## Admin manifest registration
+
+Services that expose configuration wizards declare them in proto with the
+`common.v1.admin_manifest` service option (next to `service_permissions`).
+`frame.WithAdminRegistration(sd...)` publishes them in the setup plan, on the
+setup path only, as the step `admin` (`setup.NameAdmin`). Wire it after
+`WithPermissionRegistration`: tenancy validates that every manifest procedure
+already has a registered permission, so `admin` must run after `permissions`.
+
+```go
+if frame.ShouldRunSetup(&cfg) {
+    svc.Init(ctx,
+        frame.WithPermissionRegistration(sd),
+        frame.WithAdminRegistration(sd),
+    )
+    return svc.RunSetupForProcess(ctx, &cfg)
+}
+```
+
+With neither `ADMIN_REGISTRATION_URL` nor `PERMISSIONS_REGISTRATION_URL` set no
+step is registered. A descriptor without the extension is skipped with a
+warning. Publishing uses the same authenticated client, retry schedule and
+fail-closed behaviour as permission manifests. Request body:
+
+```json
+{
+  "service": "service_checkout",
+  "manifest": { "schemaVersion": 1, "service": "service_checkout", "audiencePath": "/checkout", "wizards": [] },
+  "procedures": { "/checkout.v1.CheckoutService/UpdatePartitionMethods": ["checkout_methods_manage"] }
+}
+```
+
+`manifest` is the `AdminManifest` as protojson; `procedures` maps each RPC that
+declares `method_permissions` to its permissions.

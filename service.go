@@ -141,8 +141,10 @@ type Service struct {
 	// WithPermissionRegistration so multi-service binaries publish every
 	// namespace (repeated option calls append instead of overwriting).
 	permissionManifestSDs []protoreflect.ServiceDescriptor
-	startupRegistrations  sync.Mutex
-	shutdownTimeout       time.Duration // Overall shutdown timeout
+	// adminManifestSDs accumulates descriptors from WithAdminRegistration.
+	adminManifestSDs     []protoreflect.ServiceDescriptor
+	startupRegistrations sync.Mutex
+	shutdownTimeout      time.Duration // Overall shutdown timeout
 }
 
 type Option func(ctx context.Context, service *Service)

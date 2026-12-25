@@ -1,0 +1,33 @@
+name: Auto-Merge Labeled PRs
+on:
+  # Merge Dependabot PRs as soon as their checks finish.
+  workflow_run:
+    workflows:
+      - "docs"
+      - "Release Drafter"
+      - "💬 Gemini CLI"
+      - "🧐 Gemini Pull Request Review"
+      - "golangci-lint"
+      - "Publish New Release"
+      - "Test"
+      - "Tenancy scale"
+    types: [completed]
+  schedule:
+    - cron: "7,27,47 * * * *"
+  workflow_dispatch: {}
+jobs:
+  auto-merge:
+    # On workflow_run only react to pull-request runs and Dependabot branch
+    # pushes; skip push-to-main, tags and scheduled maintenance workflows.
+    if: >-
+      github.event_name != 'workflow_run' ||
+      github.event.workflow_run.event == 'pull_request' ||
+      github.event.workflow_run.event == 'pull_request_target' ||
+      startsWith(github.event.workflow_run.head_branch, 'dependabot/')
+    permissions:
+      actions: read
+      checks: read
+      contents: write
+      pull-requests: write
+      statuses: read
+    uses: antinvestor/common/.github/workflows/auto-merge-labeled.yml@main

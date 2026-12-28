@@ -12,18 +12,13 @@ on:
       - "Test"
       - "Tenancy scale"
     types: [completed]
+    branches:
+      - "dependabot/**"
   schedule:
     - cron: "7,27,47 * * * *"
   workflow_dispatch: {}
 jobs:
   auto-merge:
-    # On workflow_run only react to pull-request runs and Dependabot branch
-    # pushes; skip push-to-main, tags and scheduled maintenance workflows.
-    if: >-
-      github.event_name != 'workflow_run' ||
-      github.event.workflow_run.event == 'pull_request' ||
-      github.event.workflow_run.event == 'pull_request_target' ||
-      startsWith(github.event.workflow_run.head_branch, 'dependabot/')
     permissions:
       actions: write
       checks: read
